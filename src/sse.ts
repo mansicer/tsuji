@@ -1,6 +1,11 @@
 // 模板创建对话用的流式解析:Responses API 的 SSE 流、还没收完的 JSON
 // 事件和最终的 response 对象都是 API 返回的原样 JSON
 type Ev = any;
+function fatal(msg: string): Error {
+  const err: Error & { fatal?: boolean } = new Error(msg);
+  err.fatal = true;
+  return err;
+}
 // 读 Responses API 的 SSE 流,返回最终的 response 对象(和非流式时 res.json() 一样)
 export async function readResponseStream(res: Response, onEvent: (ev: Ev, text: string) => void): Promise<Ev> {
   const reader = res.body!.getReader(), dec = new TextDecoder();
@@ -17,8 +22,8 @@ export async function readResponseStream(res: Response, onEvent: (ev: Ev, text: 
       let ev: Ev; try { ev = JSON.parse(data); } catch { continue; }
       if (ev.type === "response.output_text.delta") text += ev.delta || "";
       if (ev.type === "response.completed") final = ev.response;
-      if (ev.type === "response.failed" || ev.type === "response.incomplete") throw new Error((ev.response && ev.response.error && ev.response.error.message) || ev.type);
-      if (ev.type === "error") throw new Error(ev.message || (ev.error && ev.error.message) || "stream error");
+      if (ev.type === "response.failed" || ev.type === "response.incomplete") throw fatal((ev.response && ev.response.error && ev.response.error.message) || ev.type);
+      if (ev.type === "error") throw fatal(ev.message || (ev.error && ev.error.message) || "stream error");
       try { onEvent(ev, text); } catch (e) { console.error(e); }
     }
   }

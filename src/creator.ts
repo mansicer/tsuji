@@ -11,7 +11,7 @@ import { $, el, flashBtn } from "./dom";
 export interface Draft { name: string; source: string; target: string; description: string; style: string; asrPrompt: string; spkNotes?: string; glossary: string }
 /** 对话里的一条:note 是界面提示,不发给 GPT */
 export interface CreatorMsg { role: "user" | "ai" | "note"; text: string; files?: string[] }
-export interface Creator { editId: string | null; draft: Draft | null; msgs: CreatorMsg[] }
+export interface Creator { editId: string | null; draft: Draft | null; msgs: CreatorMsg[]; pending?: { id: string; model: string; startedAt: number } }
 /** 发给 Responses API 的一段附件内容 */
 type AttachPart = { type: "input_text"; text: string } | { type: "input_image"; image_url: string } | { type: "input_file"; filename: string; file_data: string };
 
@@ -37,6 +37,7 @@ function blankDraft(): Draft { return { name: "", source: "ja", target: getUiLan
 export function openCreator(tp: Template | null): void {
   const d = tp ? { name: tp.name, source: tp.source, target: tp.target, description: tp.description || "", style: tp.style || "", asrPrompt: tp.asrPrompt || "", spkNotes: tp.spkNotes || "", glossary: tp.glossary || "" } : blankDraft();
   creator = { editId: tp ? tp.id : null, draft: d, msgs: [{ role: "note", text: tp ? t("create.welcomeEdit", { name: tp.name }) : t("create.welcome") }] };
+  creatorBusy = false;
   attachments = []; renderAttachments();
   saveCreator(); glossTextMode = false; setTab("chat"); deps.show("create");
 }
@@ -80,7 +81,18 @@ function renderGlossTable() {
   $("#gToggle").textContent = t(glossTextMode ? "draft.viewTable" : "draft.editText");
 }
 /** show("create") 时调用 */
-export function renderCreator(): void { if (!creator.draft) creator.draft = blankDraft(); renderChat(); renderDraft(); }
+export function renderCreator(): void {
+  if (!creator.draft) creator.draft = blankDraft();
+  renderChat(); renderDraft();
+  if (creator.pending && !creatorBusy) {
+    deps.applySettings();
+    if (!cfg.useServer || Date.now() - creator.pending.startedAt > 3600_000) {
+      delete creator.pending; saveCreator();
+    } else {
+      void runTurn({ body: { relay_resume: true }, model: creator.pending.model, jobId: creator.pending.id, files: [], startedAt: creator.pending.startedAt, startedOnServer: true, initStatus: t("create.stResume") });
+    }
+  }
+}
 const ENTRY = { type: "object", additionalProperties: false, required: ["text", "reading", "translation", "notes"],
   properties: { text: { type: "string" }, reading: { type: "string" }, translation: { type: "string" }, notes: { type: "string" } } };
 const CREATOR_SCHEMA = {
@@ -152,20 +164,33 @@ function renderAttachments() {
     el("span", { textContent: a.name }),
     el("button", { textContent: "×", title: t("create.attachRemove"), ariaLabel: t("create.attachRemove"), onclick: () => { attachments.splice(i, 1); renderAttachments(); } }))));
 }
-async function creatorSend() {
-  const typed = $("#chatInput").value.trim();
-  if ((!typed && !attachments.length) || creatorBusy) return;
-  const text = typed || t("create.attachOnly");
-  const files = attachments; 
-  deps.applySettings();
-  if (!cfg.hasKey) { creator.msgs.push({ role: "note", text: t("create.noKey") }); renderChat(); return; }
-  creator.msgs.push({ role: "user", text, files: files.map((a) => a.name) }); $("#chatInput").value = ""; saveCreator();
-  attachments = []; renderAttachments();
+function newJobId(): string {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID().replace(/-/g, "");
+  let s = "";
+  while (s.length < 24) s += Math.random().toString(36).slice(2);
+  return s.slice(0, 24);
+}
+function waitVisible(): Promise<void> {
+  if (typeof document === "undefined" || document.visibilityState !== "hidden") return Promise.resolve();
+  return new Promise((resolve) => {
+    const onVis = () => { if (document.visibilityState === "visible") { document.removeEventListener("visibilitychange", onVis); resolve(); } };
+    document.addEventListener("visibilitychange", onVis);
+  });
+}
+async function runTurn(opts: {
+  body: Record<string, unknown>; model: string; jobId: string | null;
+  files: typeof attachments; startedAt: number; startedOnServer: boolean; initStatus?: string;
+}) {
+  const { body, model, jobId, files, startedAt } = opts;
+  let { startedOnServer } = opts;
+  const cancelled = () => !!jobId && creator.pending?.id !== jobId;
+  if (jobId) { creator.pending = { id: jobId, model, startedAt }; saveCreator(); }
   creatorBusy = true; renderChat();
-  const t0 = performance.now();
-  let status = t("create.stStart");
-  const showStatus = () => { const n = $("#thinking"); if (n) n.textContent = t("create.thinking", { st: status, s: Math.round((performance.now() - t0) / 1000) }); };
+  let status = opts.initStatus || t("create.stStart");
+  const showStatus = () => { const n = $("#thinking"); if (n) n.textContent = t("create.thinking", { st: status, s: Math.round((Date.now() - startedAt) / 1000) }); };
   const tick = setInterval(showStatus, 1000);
+  showStatus();
+  let searchN = 0;
   // 流式:边收边显示检索进度、回复正文和已整理的条目数
   const onStream = (ev: any /* Responses API 的流事件,原样 JSON(同 sse.ts) */, buf: string) => {
     if (ev.type === "response.output_item.added" && ev.item.type === "web_search_call") status = t("create.stSearch", { n: ++searchN });
@@ -178,28 +203,35 @@ async function creatorSend() {
     } else return;
     showStatus();
   };
-  let searchN = 0;
-  const model = cfg.ctModel;
-  // 前几轮对话原样带上(不用 previous_response_id:订阅转发等不存记录的接口不支持,且重发文字比带上整段推理和检索结果更省)
-  const past = creator.msgs.slice(0, -1).filter((m) => m.role === "user" || m.role === "ai").slice(-CREATOR_TURNS * 2).map((m) => m.role === "user"
-    ? { role: "user", content: [{ type: "input_text", text: m.text + (m.files && m.files.length ? `\n\n(Attached: ${m.files.join(", ")})` : "") }] }
-    : { role: "assistant", content: [{ type: "output_text", text: m.text }] });
   const call = async () => {
-    const body: { stream?: boolean; [k: string]: unknown } = {
-      model, reasoning: { effort: "medium" }, instructions: CREATOR_SYSTEM(), tools: [{ type: "web_search" }],
-      input: [...past, { role: "user", content: [
-        { type: "input_text", text: `${text}${files.length ? `\n\n(Attached: ${files.map((a) => a.name).join(", ")})` : ""}\n\n---\nCurrent draft (JSON; may include the user's manual edits):\n${JSON.stringify(draftForGPT())}` },
-        ...files.map((a) => a.part),
-      ] }],
-      text: { format: { type: "json_schema", name: "template_turn", strict: true, schema: CREATOR_SCHEMA } },
-    };
-    body.stream = true;
-    const res = await fetch(cfg.apiBase + "/responses", { method: "POST", headers: deps.apiHeaders(), body: JSON.stringify(body) });
-    if (!res.ok) { const err: Error & { status?: number } = new Error(`${res.status}: ${(await res.text()).slice(0, 300)}`); err.status = res.status; throw err; }
-    return readResponseStream(res, onStream);
+    const maxTry = jobId ? 6 : 1;
+    for (let attempt = 0; ; attempt++) {
+      searchN = 0;
+      const b = $("#liveReply"); if (b) { b.hidden = true; b.replaceChildren(); }
+      try {
+        const reqBody = startedOnServer ? { relay_resume: true } : body;
+        const headers = jobId ? { ...deps.apiHeaders(), "X-Relay-Job": jobId } : deps.apiHeaders();
+        const res = await fetch(cfg.apiBase + "/responses", { method: "POST", headers, body: JSON.stringify(reqBody) });
+        if (!res.ok) { const err: Error & { status?: number } = new Error(`${res.status}: ${(await res.text()).slice(0, 300)}`); err.status = res.status; throw err; }
+        startedOnServer = true;
+        return await readResponseStream(res, onStream);
+      } catch (e) {
+        if (cancelled()) return null;
+        const err = e as Error & { status?: number; fatal?: boolean };
+        if (jobId && !err.status && !err.fatal && attempt < maxTry - 1) {
+          status = t("create.stReconnect"); showStatus();
+          await waitVisible();
+          await new Promise((r) => setTimeout(r, Math.min(2000 * (attempt + 1), 8000)));
+          if (cancelled()) return null;
+          continue;
+        }
+        throw e;
+      }
+    }
   };
   try {
     const d = await call();
+    if (!d || cancelled()) return;
     const searches = (d.output || []).filter((o: any /* response.output 里的一项,原样 JSON */) => o.type === "web_search_call").length;
     deps.addMtCost(model, d.usage, searches * WEB_SEARCH_PER_CALL);
     const msg = (d.output || []).find((o: any /* 同上 */) => o.type === "message");
@@ -208,15 +240,45 @@ async function creatorSend() {
     creator.draft = { name: tp.name, source: tp.source, target: tp.target, description: tp.description, style: tp.style, asrPrompt: tp.asrPrompt, spkNotes: tp.spkNotes, glossary: glossaryText(tp.speakers, tp.terms) };
     creator.msgs.push({ role: "ai", text: out.reply });
     creator.msgs.push({ role: "note", text: t("create.updated", { p: tp.speakers.length, n: tp.terms.length }) });
+    delete creator.pending;
   } catch (e) {
+    if (cancelled()) return;
     console.error(e);
+    delete creator.pending;
     creator.msgs.push({ role: "note", text: t("create.err", { m: (e as Error).message }) });
     if (files.length && !attachments.length) { attachments = files; renderAttachments(); } // 失败时把附件放回去,方便重发
   } finally {
     clearInterval(tick);
-    creatorBusy = false; saveCreator();
-    if (state.view === "create") { renderChat(); renderDraft(); }
+    if (!cancelled()) {
+      creatorBusy = false; saveCreator();
+      if (state.view === "create") { renderChat(); renderDraft(); }
+    }
   }
+}
+async function creatorSend() {
+  const typed = $("#chatInput").value.trim();
+  if ((!typed && !attachments.length) || creatorBusy) return;
+  const text = typed || t("create.attachOnly");
+  const files = attachments;
+  deps.applySettings();
+  if (!cfg.hasKey) { creator.msgs.push({ role: "note", text: t("create.noKey") }); renderChat(); return; }
+  creator.msgs.push({ role: "user", text, files: files.map((a) => a.name) }); $("#chatInput").value = ""; saveCreator();
+  attachments = []; renderAttachments();
+  const model = cfg.ctModel;
+  // 前几轮对话原样带上(不用 previous_response_id:订阅转发等不存记录的接口不支持,且重发文字比带上整段推理和检索结果更省)
+  const past = creator.msgs.slice(0, -1).filter((m) => m.role === "user" || m.role === "ai").slice(-CREATOR_TURNS * 2).map((m) => m.role === "user"
+    ? { role: "user", content: [{ type: "input_text", text: m.text + (m.files && m.files.length ? `\n\n(Attached: ${m.files.join(", ")})` : "") }] }
+    : { role: "assistant", content: [{ type: "output_text", text: m.text }] });
+  const body: Record<string, unknown> = {
+    model, reasoning: { effort: "medium" }, instructions: CREATOR_SYSTEM(), tools: [{ type: "web_search" }],
+    input: [...past, { role: "user", content: [
+      { type: "input_text", text: `${text}${files.length ? `\n\n(Attached: ${files.map((a) => a.name).join(", ")})` : ""}\n\n---\nCurrent draft (JSON; may include the user's manual edits):\n${JSON.stringify(draftForGPT())}` },
+      ...files.map((a) => a.part),
+    ] }],
+    text: { format: { type: "json_schema", name: "template_turn", strict: true, schema: CREATOR_SCHEMA } },
+    stream: true,
+  };
+  await runTurn({ body, model, jobId: cfg.useServer ? newJobId() : null, files, startedAt: Date.now(), startedOnServer: false });
 }
 function saveDraft() {
   const d = creator.draft!;
@@ -247,6 +309,7 @@ export function initCreator(d: CreatorDeps): void {
     const b = e.target as HTMLElement;
     if (!b.dataset.armed) { b.dataset.armed = "1"; flashBtn(b, t("draft.discardSure")); setTimeout(() => delete b.dataset.armed, 2000); return; }
     attachments = []; renderAttachments();
+    creatorBusy = false;
     creator = { editId: null, draft: null, msgs: [] }; store.set("creator", null); deps.show("tpl");
   };
 }
