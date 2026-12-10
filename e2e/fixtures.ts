@@ -4,7 +4,10 @@ import type { Page } from "@playwright/test";
 export { test, expect } from "@playwright/test";
 
 declare global {
-  interface Window { __t: any; __ws: any; __wss: any[]; __reqs: string[]; __done: number; __delay: number; __srv: { templates: Record<string, any> } }
+  interface Window {
+    __t: any; __ws: any; __wss: any[]; __reqs: string[]; __done: number; __delay: number; __srv: { templates: Record<string, any> };
+    __cfg?: Record<string, unknown>; __api: string[]; __tokens: any[];
+  }
 }
 
 /** 会话 A(当前,有一句旧版存在 localStorage 的字幕)和会话 B。只在第一次加载时写入,刷新后保留页面自己存的数据 */
@@ -24,15 +27,21 @@ function seed() {
 export const srvTemplates = (page: Page) => page.evaluate(() => Object.values(JSON.parse(sessionStorage.getItem("srv.templates") || "{}")) as any[]);
 
 /**
- * 假 WebSocket(测试里用 emit 推识别结果)和假的服务器接口:
- * /api/config;/api/templates 增删查(存 sessionStorage);/api/translate 延迟 __delay 毫秒,译文为 "T:" + 原文,并记一条翻译记忆。
- * __reqs 里记每个翻译请求:按服务器的拼法写出上下文(「原文 → 译文」)和新句
+ * 换一种部署的 /config(在 openApp 之前调用),例如 { asrMode: "token" }、{ serverTemplates: false }。
+ * password:这个部署要密码登录(/config 先回 401 + login,POST /login 密码对了才放行,登录状态存 sessionStorage)
+ */
+export const useConfig = (page: Page, extra: Record<string, unknown>) => page.addInitScript((x) => { window.__cfg = x; }, extra);
+
+/**
+ * 假 WebSocket(测试里用 emit 推识别结果;记下 url 和子协议)和假的服务器接口:
+ * /api/config(按 useConfig 改);/api/login、/api/logout;/api/asr/token(token 模式,请求记在 __tokens);/api/templates 增删查(存 sessionStorage);/api/translate 延迟 __delay 毫秒,译文为 "T:" + 原文,并记一条翻译记忆。
+ * __api 记每个接口请求(「方法 路径」);__reqs 里记每个翻译请求:按服务器的拼法写出上下文(「原文 → 译文」)和新句
  */
 function fakes() {
-  window.__wss = []; window.__reqs = []; window.__done = 0; window.__delay = 1500;
+  window.__wss = []; window.__reqs = []; window.__done = 0; window.__delay = 1500; window.__api = []; window.__tokens = [];
   class FakeWS {
-    readyState = 0; sent: string[] = []; onopen: any; onmessage: any; onclose: any; url: string;
-    constructor(url: string) { this.url = url; window.__ws = this; window.__wss.push(this); setTimeout(() => { this.readyState = 1; this.onopen && this.onopen(); }, 50); }
+    readyState = 0; sent: string[] = []; onopen: any; onmessage: any; onclose: any; url: string; protocols: string[];
+    constructor(url: string, protocols?: string | string[]) { this.url = url; this.protocols = protocols == null ? [] : ([] as string[]).concat(protocols); window.__ws = this; window.__wss.push(this); setTimeout(() => { this.readyState = 1; this.onopen && this.onopen(); }, 50); }
     send(m: string) { this.sent.push(m); }
     close() { this.readyState = 3; }
     emit(m: unknown) { this.onmessage && this.onmessage({ data: JSON.stringify(m) }); }
@@ -44,7 +53,22 @@ function fakes() {
   window.fetch = async (url, opt) => {
     const u = new URL(String(url), location.href), path = u.pathname.replace(/^.*?\/api(?=\/)/, ""), method = (opt && opt.method) || "GET";
     if (!/\/api\//.test(u.pathname)) return real(url, opt);
-    if (path === "/config") return ok({ user: "test", models: { asr: ["gpt-transcribe", "gpt-live-transcribe"], mt: ["gpt-6.1-sol", "gpt-6-luna"], ct: ["gpt-6.1-sol", "gpt-6-luna"] }, defaults: { asr: "gpt-live-transcribe", mt: "gpt-6-luna", ct: "gpt-6.1-sol", mtEffort: "medium" } });
+    window.__api.push(method + " " + path);
+    const { password, ...extra } = (window.__cfg || {}) as { password?: string };
+    const err = (status: number, x: object) => new Response(JSON.stringify(x), { status, headers: { "Content-Type": "application/json" } });
+    if (path === "/login") {
+      const b = JSON.parse(String(opt!.body));
+      if (b.password !== password) return err(401, { error: "wrong password", login: true });
+      sessionStorage.setItem("srv.user", b.name || "default");
+      return ok({ user: b.name || "default" });
+    }
+    if (path === "/logout") { sessionStorage.removeItem("srv.user"); return ok({ ok: true }); }
+    if (password && !sessionStorage.getItem("srv.user")) return err(401, { error: "login required", login: true });
+    if (path === "/config") return ok({ user: sessionStorage.getItem("srv.user") || "test", models: { asr: ["gpt-transcribe", "gpt-live-transcribe"], mt: ["gpt-6.1-sol", "gpt-6-luna"], ct: ["gpt-6.1-sol", "gpt-6-luna"] }, defaults: { asr: "gpt-live-transcribe", mt: "gpt-6-luna", ct: "gpt-6.1-sol", mtEffort: "medium" }, ...(password ? { login: true } : {}), ...extra });
+    if (path === "/asr/token") {
+      window.__tokens.push(JSON.parse(String(opt!.body)));
+      return ok({ value: "ek_test" + window.__tokens.length, expires_at: Math.floor(Date.now() / 1000) + 600, url: "wss://api.openai.com/v1/realtime?intent=transcription" });
+    }
     if (path === "/templates") return ok({ templates: Object.values(store()) });
     const m = path.match(/^\/templates\/(.+)$/);
     if (m) {

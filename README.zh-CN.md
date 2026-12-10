@@ -16,8 +16,10 @@
 
 <p align="center"><a href="README.md">English</a> · 简体中文</p>
 
+<p align="center"><a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fmansicer%2Ftsuji&project-name=tsuji&repository-name=tsuji&env=OPENAI_API_KEY,ACCESS_PASSWORD&envDescription=OpenAI%20API%20key%20%28used%20only%20on%20the%20server%29%20and%20an%20access%20password%20for%20your%20deployment.&envLink=https%3A%2F%2Fgithub.com%2Fmansicer%2Ftsuji%23deploy-to-vercel"><img src="https://vercel.com/button" alt="Deploy with Vercel"></a></p>
+
 手机或电脑浏览器直接开麦,连续收音 → OpenAI Realtime 语音识别 → GPT 按模板词表校正并翻译,一句一句出双语字幕。
-不用装 App:页面在浏览器里运行,连到你自己部署的 Tsuji 服务器。服务器保管 OpenAI 密钥、模型列表和提示词,所有模型请求(语音识别、翻译、摘要、说话人判定、模板创建)都经它转发;收音、字幕、会话、文件解码和声纹分组留在浏览器里。
+不用装 App:页面在浏览器里运行,连到一个 Tsuji 服务器:可以用自己的 OpenAI API 密钥[一键部署到 Vercel](#部署到-vercel),也可以[自己托管](#自托管进阶)。服务器保管 OpenAI 密钥、模型列表和提示词,所有模型请求(语音识别、翻译、摘要、说话人判定、模板创建)都经它转发;收音、字幕、会话、文件解码和声纹分组留在浏览器里。
 
 - **模板**:节目或活动的背景说明、出演者和专有名词表、译文风格。同一份词表同时给识别(提示词 / 关键词)和翻译(按读音纠正听错的人名、统一译名)。可以和 GPT 对话、上传课件等资料新建模板,也可以导入导出。每个模板可以存在服务器上(按登录用户,各设备通用),或者只存在本机。
 - **翻译记忆**:翻译时模型可以把对后续翻译有用的信息(谁在场、当前话题、昵称、某个词指什么)记成简短笔记,之后每批翻译都会带上;按会话保存,在「记录」里查看。
@@ -34,6 +36,24 @@
 
 现场注意:屏幕保持常亮、不要切到别的 App(iOS 切后台会停麦),手机朝向音箱。另外请先确认会场规定,很多活动禁止录音录像。
 
+## 部署到 Vercel
+
+最快的部署方式。需要一个能用 Realtime 转写模型的 [OpenAI API 密钥](https://platform.openai.com/api-keys)。
+
+1. 点上面的 **Deploy with Vercel**。Vercel 会把本仓库复制到你的 GitHub 账号并建好项目。
+2. 填它要求的两个变量:
+   - `OPENAI_API_KEY`:OpenAI API 密钥。只留在服务器上,不会发给浏览器。
+   - `ACCESS_PASSWORD`:页面的访问密码。知道密码的人都能花你的 API 额度,请设得复杂一些。
+3. 部署完成后打开项目网址,输入密码登录。显示名可以不填;几个人共用一个部署时,服务器上的模板按显示名分开存。
+
+**可选:把模板存在服务器上。** 不加存储时模板只存在各自的浏览器里。想在多台设备间共用,从 [Vercel Marketplace](https://vercel.com/marketplace/upstash) 添加 **Upstash for Redis**(项目 → Storage → Create database),连到项目后重新部署即可;服务器会读取它设置的 `KV_REST_API_*` 变量。
+
+和自托管的区别:
+- **语音识别**:服务器签发短时的 client secret,浏览器直接连 OpenAI。音频不经过 Vercel,API 密钥也不离开服务器。
+- **只能用 API 计费**:所有请求都记在你的 OpenAI API 账户上。下文的 ChatGPT 订阅转接需要常驻的服务器。
+- **函数最长 300 秒**:模板创建里耗时很长的一轮(联网搜索加大附件)可能被中断,而且不能续读,需要重新发送。
+- 改了 `ACCESS_PASSWORD` 所有人都要重新登录。其他变量(`AUTH_SECRET`、`TEXT_API`、`MODELS_FILE` 等)见 [docs/server-api.md](docs/server-api.md#deployment-modes)。
+
 ## 架构
 
 ```
@@ -43,14 +63,14 @@
 CAM++ 声纹分组                服务器模板
 ```
 
-页面按 `VITE_API`(默认 `/api`)访问服务器;服务器的路由不带前缀,由反代去掉。完整接口和服务器的环境变量见 [docs/server-api.md](docs/server-api.md)。
+页面按 `VITE_API`(默认 `/api`)访问服务器;服务器的路由不带前缀,由反代(或 Vercel 的路由改写)去掉。在 Vercel 上语音识别不经服务器:服务器签发一个短时令牌,浏览器拿它把音频直接发给 OpenAI。完整接口和服务器的环境变量见 [docs/server-api.md](docs/server-api.md)。
 
 ## 开发
 
 ```bash
 npm install
 npm run dev            # 页面开发服务器;/api/* 转给 127.0.0.1:8787 上的 Tsuji 服务器
-npm run start:server   # Tsuji 服务器(配 TEXT_API_KEY_FILE / REALTIME_API_KEY_FILE,本机用再配 DEFAULT_USER)
+npm run start:server   # Tsuji 服务器(配 OPENAI_API_KEY,本机用再配 DEFAULT_USER)
 npm test               # 单元测试
 npm run build          # 页面,输出到 dist/
 npm run build:server   # 服务器,单个文件 dist-server/tsuji-server.mjs(Node 22+)
@@ -59,7 +79,9 @@ npm run e2e            # 端到端测试:在 Chromium 里跑 dist/,服务器和�
 
 首次 `npm run dev` / `build` 会下载 28 MB 的声纹模型到 `public/models/`。大文件都和页面同源发布,不依赖外部 CDN:ffmpeg.wasm(32 MB)和 onnxruntime-web 的 wasm(14 MB)来自 npm 依赖,CAM++ 模型构建前由 `scripts/fetch-model.mjs` 下载并校验 sha256。三者都只在用到时才加载。
 
-## 部署(自托管)
+## 自托管(进阶)
+
+想用自己的登录方式、不受时长限制,或者用 ChatGPT 订阅转接时,把服务器部署在自己的机器上。
 
 ```bash
 cp .env.selfhost.example .env.selfhost   # 填发布目标和路径

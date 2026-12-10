@@ -5,6 +5,7 @@ import type { MemoOps } from "./memo";
 import type { GlossEntry } from "./glossary";
 import type { JudgeInput, JudgeOutput } from "./spk/judge";
 import type { JudgeApiGroup, JudgeApiLine } from "./spk/live-judge";
+import { store } from "./storage";
 
 /** 接口前缀:构建时由 VITE_API 决定,默认同站的 /api(反向代理去掉前缀后转给服务器) */
 export const API_BASE: string = (import.meta.env.VITE_API || "/api").replace(/\/+$/, "");
@@ -14,29 +15,50 @@ export interface ServerConfig {
   user: string;
   models: { asr: string[]; mt: string[]; ct: string[] };
   defaults: { asr: string; mt: string; ct: string; mtEffort: string };
+  /** 部署方式(见 docs/server-api.md「Deployment modes」);旧服务器没有这些字段,按自托管处理 */
+  asrMode?: "relay" | "token"; serverTemplates?: boolean; login?: boolean; creatorResume?: boolean;
 }
-/** 服务器返回的错误:status 是 HTTP 状态(401 = 没登录) */
+/** 服务器的能力:取到 /config 后更新并存本机,刷新后在 /config 回来之前也按上次的来 */
+export interface Caps { asrMode: "relay" | "token"; serverTemplates: boolean; login: boolean; creatorResume: boolean }
+export const caps: Caps = { asrMode: "relay", serverTemplates: true, login: false, creatorResume: true, ...(store.json("srvCaps", {}) as Partial<Caps>) };
+function setCaps(c: ServerConfig): void {
+  Object.assign(caps, { asrMode: c.asrMode === "token" ? "token" : "relay", serverTemplates: c.serverTemplates !== false, login: !!c.login, creatorResume: c.creatorResume !== false });
+  store.set("srvCaps", JSON.stringify(caps));
+}
+/** 服务器返回的错误:status 是 HTTP 状态(401 = 没登录);login = 这个部署可以用密码登录(该弹登录框) */
 export class ApiError extends Error {
-  status: number;
-  constructor(status: number, msg: string) { super(`${status}: ${msg}`); this.status = status; }
+  status: number; login: boolean;
+  constructor(status: number, msg: string, login = false) { super(`${status}: ${msg}`); this.status = status; this.login = login; }
 }
 type Fetch = typeof fetch;
 
 async function fail(res: Response): Promise<ApiError> {
   const txt = await res.text().catch(() => "");
-  let msg = txt;
-  try { const j = JSON.parse(txt); if (j && typeof j.error === "string") msg = j.error; } catch {}
-  return new ApiError(res.status, msg.slice(0, 300));
+  let msg = txt, login = false;
+  try { const j = JSON.parse(txt); if (j && typeof j.error === "string") msg = j.error; login = res.status === 401 && !!(j && j.login); } catch {}
+  return new ApiError(res.status, msg.slice(0, 300), login);
 }
+/** 任何请求得到「401 + login」时调用(main.ts 弹登录框) */
+let onLogin: (() => void) | null = null;
+export function setLoginHandler(fn: () => void): void { onLogin = fn; }
 async function call(path: string, init: RequestInit = {}, f: Fetch = fetch): Promise<Response> {
   const res = await f(API_BASE + path, { ...init, headers: { "Content-Type": "application/json", ...(init.headers as Record<string, string> | undefined) } });
-  if (!res.ok) throw await fail(res);
+  if (!res.ok) {
+    const e = await fail(res);
+    if (e.login && onLogin) onLogin();
+    throw e;
+  }
   return res;
 }
 async function json<T>(path: string, init?: RequestInit, f?: Fetch): Promise<T> { return (await call(path, init, f)).json(); }
 const post = (body: unknown, signal?: AbortSignal): RequestInit => ({ method: "POST", body: JSON.stringify(body), signal });
 
-export const getConfig = (): Promise<ServerConfig> => json("/config");
+export async function getConfig(): Promise<ServerConfig> { const c = await json<ServerConfig>("/config"); setCaps(c); return c; }
+
+// ---------- 登录(只有用密码登录的部署才有,见 caps.login) ----------
+/** name:显示名;服务器上的模板按它分开存 */
+export async function login(password: string, name?: string): Promise<{ user: string }> { return json("/login", post({ password, ...(name ? { name } : {}) })); }
+export async function logout(): Promise<void> { await call("/logout", { method: "POST" }); }
 
 // ---------- 模板(存在服务器上的,按用户) ----------
 export async function listTemplates(): Promise<Template[]> { return (await json<{ templates: Template[] }>("/templates")).templates || []; }
@@ -102,12 +124,33 @@ export interface CreatorReq {
   past: { role: "user" | "ai"; text: string; files?: string[] }[];
   draft: unknown;
 }
-/** jobId:服务器按它保存任务,断线后用 resume 接着读同一个任务 */
+/** jobId:服务器按它保存任务,断线后用 resume 接着读同一个任务;服务器不支持续读(caps.creatorResume = false)时不带任务号 */
 export function creator(body: CreatorReq | { resume: true }, jobId: string): Promise<Response> {
-  return call("/creator", { method: "POST", headers: { "X-Relay-Job": jobId }, body: JSON.stringify(body) });
+  return call("/creator", { method: "POST", headers: caps.creatorResume ? { "X-Relay-Job": jobId } : {}, body: JSON.stringify(body) });
 }
 
-// ---------- 识别(WebSocket,服务器转发到 Realtime) ----------
+// ---------- 识别(WebSocket) ----------
+// relay:连服务器的 /asr,服务器转发到 Realtime。token:向服务器要一个短时的 client secret,浏览器直连 OpenAI(音频不经服务器,API 密钥不出服务器)
+export interface AsrToken { value: string; expires_at: number; url: string }
+/** session = 本来要在 session.update 里发的转写配置;服务器按白名单定模型 */
+export const asrToken = (model: string, session: unknown): Promise<AsrToken> => json("/asr/token", post({ model, session }));
+/** 每条连接用的会话配置,用来判断改设置时要不要重连(token 模式) */
+const asrSess = new WeakMap<WebSocket, string>();
+/** 打开识别连接。token 模式每次(重)连都要新令牌,配置在令牌里,不再发 session.update(也不发自己的模型) */
+export async function openAsr(model: string, session: unknown): Promise<WebSocket> {
+  if (caps.asrMode !== "token") {
+    return new WebSocket(asrUrl(model)); // 连上后由 updateAsr 发 session.update
+  }
+  const tk = await asrToken(model, session);
+  const ws = new WebSocket(tk.url, ["realtime", "openai-insecure-api-key." + tk.value]);
+  asrSess.set(ws, JSON.stringify(session));
+  return ws;
+}
+/** 连上时和收音中改了识别设置时调用。relay:发 session.update;token:配置和令牌里的不同就断开,onclose 会拿新令牌重连 */
+export function updateAsr(ws: WebSocket, session: unknown): void {
+  if (caps.asrMode !== "token") ws.send(JSON.stringify({ type: "session.update", session }));
+  else if (asrSess.get(ws) !== JSON.stringify(session)) ws.close();
+}
 export function asrUrl(model: string): string {
   const u = new URL(API_BASE + "/asr", location.href);
   u.protocol = u.protocol === "https:" ? "wss:" : "ws:";

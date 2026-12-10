@@ -67,7 +67,7 @@ function renderChat() {
 function renderDraft() {
   const d = creator.draft!;
   $("#dName").value = d.name; $("#dSource").value = d.source; $("#dTarget").value = d.target;
-  $("#dServer").checked = creatorScope() === "server"; $("#dServerBox").hidden = !!creator.builtin;
+  $("#dServer").checked = creatorScope() === "server"; $("#dServerBox").hidden = !!creator.builtin || !api.caps.serverTemplates; // 部署没有服务器模板时全存本机
   $("#dDesc").value = d.description; $("#dStyle").value = d.style; $("#dAsr").value = d.asrPrompt; $("#dSpkNotes").value = d.spkNotes || ""; $("#dGlossText").value = d.glossary;
   renderGlossTable();
 }
@@ -81,7 +81,7 @@ function renderGlossTable() {
   $("#gToggle").textContent = t(glossTextMode ? "draft.viewTable" : "draft.editText");
 }
 /** 没记 scope 的旧草稿:编辑已有模板按它现在的位置,新建默认存服务器 */
-function creatorScope(): "server" | "local" { return creator.scope || (creator.editId ? "local" : "server"); }
+function creatorScope(): "server" | "local" { return !api.caps.serverTemplates ? "local" : creator.scope || (creator.editId ? "local" : "server"); }
 /** show("create") 时调用 */
 export function renderCreator(): void {
   if (!creator.draft) creator.draft = blankDraft();
@@ -90,6 +90,8 @@ export function renderCreator(): void {
     deps.applySettings();
     if (Date.now() - creator.pending.startedAt > 3600_000) {
       delete creator.pending; saveCreator();
+    } else if (!api.caps.creatorResume) { // 服务器不能续读:刷新前没跑完的这一轮丢了,请用户重发
+      delete creator.pending; creator.msgs.push({ role: "note", text: t("create.lost") }); saveCreator(); renderChat();
     } else {
       void runTurn({ body: null, model: creator.pending.model, jobId: creator.pending.id, files: [], startedAt: creator.pending.startedAt, startedOnServer: true, initStatus: t("create.stResume") });
     }
@@ -167,7 +169,7 @@ async function runTurn(opts: {
     showStatus();
   };
   const call = async () => {
-    const maxTry = 6;
+    const maxTry = api.caps.creatorResume ? 6 : 1; // 不能续读时重试会重新提交(重复计费),只试一次
     for (let attempt = 0; ; attempt++) {
       searchN = 0;
       const b = $("#liveReply"); if (b) { b.hidden = true; b.replaceChildren(); }

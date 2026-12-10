@@ -16,9 +16,11 @@
 
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
 
+<p align="center"><a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fmansicer%2Ftsuji&project-name=tsuji&repository-name=tsuji&env=OPENAI_API_KEY,ACCESS_PASSWORD&envDescription=OpenAI%20API%20key%20%28used%20only%20on%20the%20server%29%20and%20an%20access%20password%20for%20your%20deployment.&envLink=https%3A%2F%2Fgithub.com%2Fmansicer%2Ftsuji%23deploy-to-vercel"><img src="https://vercel.com/button" alt="Deploy with Vercel"></a></p>
+
 **Live bilingual subtitles in your browser.** Open the page on your phone or laptop, start the microphone, and Tsuji turns continuous speech into line-by-line bilingual subtitles: OpenAI Realtime transcribes, then GPT corrects the transcript against your glossary and translates it.
 
-No app to install: the page runs in the browser and talks to a small Tsuji server you host. The server holds the OpenAI keys, the model list and the prompts, and relays every model request (speech recognition, translation, summaries, speaker naming, template creation). Microphone capture, subtitles, sessions, file decoding and voice grouping stay in the browser.
+No app to install: the page runs in the browser and talks to a small Tsuji server. [Deploy it to Vercel](#deploy-to-vercel) in one click with your OpenAI API key, or [host it yourself](#self-hosting-advanced). The server holds the OpenAI keys, the model list and the prompts, and relays every model request (speech recognition, translation, summaries, speaker naming, template creation). Microphone capture, subtitles, sessions, file decoding and voice grouping stay in the browser.
 
 *Tsuji (通事) were the official interpreters of Edo-period Japan.*
 
@@ -44,6 +46,24 @@ At live events: keep the screen on, don't switch to another app (iOS stops the m
 - **MyGO!!!!!の迷子集会**: BanG Dream! MyGO!!!!! radio show (characters, voice actors, songs, speaker cues)
 - **EXTEND STEP HOOOOPE! 番組イベント2026**: live event of a rookie voice-actor radio show by Bunka Hoso Extend
 
+## Deploy to Vercel
+
+The quickest way to run your own copy. You need an [OpenAI API key](https://platform.openai.com/api-keys) with access to the Realtime transcription models.
+
+1. Click **Deploy with Vercel** above. Vercel copies this repository into your GitHub account and creates a project.
+2. Fill in the two variables it asks for:
+   - `OPENAI_API_KEY`: your OpenAI API key. It stays on the server and is never sent to the browser.
+   - `ACCESS_PASSWORD`: the password for the page. Anyone with it can spend your API credit, so pick a strong one.
+3. Deploy, open the project URL and sign in with the password. The optional display name keeps server-side templates apart when several people share one deployment.
+
+**Optional: keep templates on the server.** Without storage, templates are saved in each browser only. To share them across devices, add **Upstash for Redis** from the [Vercel Marketplace](https://vercel.com/marketplace/upstash) (project → Storage → Create database), connect it to the project and redeploy. The server picks up the `KV_REST_API_*` variables it sets.
+
+How the Vercel deployment differs from self-hosting:
+- **Speech recognition** connects the browser directly to OpenAI using a short-lived client secret minted by the server, so audio does not pass through Vercel and your API key never leaves the server.
+- **API billing only**: every request is charged to your OpenAI API account. The ChatGPT-subscription relay below needs a long-running server.
+- **300-second function limit**: a long template-creator turn (web search plus large attachments) can be cut off and cannot be resumed; send it again.
+- Changing `ACCESS_PASSWORD` signs everyone out. Other variables (`AUTH_SECRET`, `TEXT_API`, `MODELS_FILE`, …) are listed in [docs/server-api.md](docs/server-api.md#deployment-modes).
+
 ## Architecture
 
 ```
@@ -53,14 +73,14 @@ subtitles, ffmpeg.wasm,              prompts, server-side      Chat Completions,
 CAM++ voice grouping                 templates per user
 ```
 
-The page calls the server under `VITE_API` (default `/api`); the server's routes have no prefix, so the reverse proxy strips it. The full API and the server's environment variables are in [docs/server-api.md](docs/server-api.md).
+The page calls the server under `VITE_API` (default `/api`); the server's routes have no prefix, so the reverse proxy (or the Vercel rewrite) strips it. On Vercel, speech recognition skips the server: the browser streams audio straight to OpenAI with a short-lived token the server mints. The full API and the server's environment variables are in [docs/server-api.md](docs/server-api.md).
 
 ## Development
 
 ```bash
 npm install
 npm run dev            # page dev server; /api/* is proxied to the Tsuji server on 127.0.0.1:8787
-npm run start:server   # Tsuji server (set TEXT_API_KEY_FILE / REALTIME_API_KEY_FILE, and DEFAULT_USER for local use)
+npm run start:server   # Tsuji server (set OPENAI_API_KEY, and DEFAULT_USER for local use)
 npm test               # unit tests
 npm run build          # page, output in dist/
 npm run build:server   # server, one file: dist-server/tsuji-server.mjs (Node 22+)
@@ -69,7 +89,9 @@ npm run e2e            # end-to-end tests in Chromium against dist/ (fake server
 
 The first `npm run dev` / `build` downloads the 28 MB speaker model to `public/models/`. All large assets are served from the same origin with no external CDN: ffmpeg.wasm (32 MB) and the onnxruntime-web wasm (14 MB) come from npm dependencies, and the CAM++ model is downloaded and sha256-verified by `scripts/fetch-model.mjs` before the build. Each is loaded only when needed.
 
-## Deployment (self-hosted)
+## Self-hosting (advanced)
+
+Run the server on your own machine when you want your own login, no time limits, or the ChatGPT-subscription relay.
 
 ```bash
 cp .env.selfhost.example .env.selfhost   # fill in the deploy target and paths
