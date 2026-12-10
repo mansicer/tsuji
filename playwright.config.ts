@@ -8,6 +8,8 @@ export default defineConfig({
   testDir: "e2e",
   testMatch: "*.e2e.ts",
   timeout: 60_000,
+  // CI 的机器有 4 核:按文件并行(同一个文件里的测试仍然顺序跑)
+  workers: process.env.CI ? 4 : undefined,
   reporter: process.env.CI ? [["github"], ["list"]] : "list",
   use: {
     baseURL: `http://localhost:${port}/`,
