@@ -72,6 +72,33 @@ test("relay mode still sends session.update over the server's /asr", async ({ pa
   expect(await page.evaluate(() => window.__tokens.length)).toBe(0);
 });
 
+/** 发出的帧:文本帧给 type,二进制帧给 "bin:<字节数>" */
+const frames = (page: import("@playwright/test").Page) => page.evaluate(() => window.__ws.sent.map((m: any) => typeof m === "string" ? JSON.parse(m).type : "bin:" + m.byteLength));
+const waitAudio = (page: import("@playwright/test").Page) => page.waitForFunction(() => window.__ws.sent.length >= 4);
+
+test("relay with asrBinary: audio goes out as raw PCM16 binary frames, control events stay JSON", async ({ page }) => {
+  await useConfig(page, { asrBinary: true });
+  const errors = await openApp(page);
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await start(page); await waitAudio(page);
+  const f = await frames(page);
+  expect(f[0]).toBe("session.update");
+  expect(f.slice(1).every((x: string) => x === "bin:4800")).toBe(true); // 100 ms @ 24 kHz × 2 字节
+  await page.click("#go");
+  expect(errors).toEqual([]);
+});
+
+test("relay without asrBinary (older server) and token mode keep sending JSON append events", async ({ page }) => {
+  await openApp(page);
+  await start(page); await waitAudio(page);
+  expect((await frames(page)).slice(1).every((x: string) => x === "input_audio_buffer.append")).toBe(true);
+  await page.click("#go");
+  await useConfig(page, { asrMode: "token", asrBinary: true });
+  await page.reload(); await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await start(page); await waitAudio(page);
+  expect((await frames(page)).every((x: string) => x === "input_audio_buffer.append")).toBe(true);
+});
+
 test("without server templates: no save-on-server option, no scope badges, no template requests", async ({ page }) => {
   await useConfig(page, { serverTemplates: false });
   const errors = await openApp(page);

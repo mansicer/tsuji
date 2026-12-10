@@ -58,6 +58,7 @@ describe("config 和权限", () => {
     expect(j.user).toBe("alice");
     expect(j.defaults).toEqual({ asr: "gpt-live-transcribe", mt: "gpt-6-luna", ct: "gpt-6.1-sol", mtEffort: "medium" });
     expect(j.models.asr).toContain("gpt-transcribe");
+    expect(j.asrBinary).toBe(true); // /asr 收二进制音频帧
   });
   it("没有用户头时 401", async () => {
     expect((await fetch(base + "/config")).status).toBe(401);
@@ -202,6 +203,23 @@ describe("/asr", () => {
     expect(JSON.parse(upMsgs[0]).session.audio.input.transcription).toEqual({ model: "gpt-transcribe", language: "ja" });
     expect(JSON.parse(upMsgs[1])).toEqual({ type: "input_audio_buffer.append", audio: "AAA" });
     expect(got).toEqual([{ type: "echo", n: 1 }, { type: "echo", n: 2 }]);
+    const closed = new Promise((r) => ws.on("close", r));
+    for (const c of wssUp.clients) c.close(1000, "bye");
+    await closed;
+  });
+  it("二进制帧当 PCM16 音频包成 append 转给上游,文本帧照旧原样转", async () => {
+    upMsgs.length = 0;
+    const ws = open("?model=gpt-transcribe");
+    await new Promise((r) => ws.on("open", r));
+    const pcm = Int16Array.from([0, 1, -1, 32767, -32768]);
+    ws.send(pcm, { binary: true }); // 上游可能还没连上:先缓存的也要包
+    ws.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+    await new Promise<void>((r) => { const t = setInterval(() => { if (upMsgs.length >= 2) { clearInterval(t); r(); } }, 10); });
+    ws.send(new Uint8Array([1, 2, 3, 4]), { binary: true }); // 上游已连上后直接转的
+    await new Promise<void>((r) => { const t = setInterval(() => { if (upMsgs.length >= 3) { clearInterval(t); r(); } }, 10); });
+    expect(JSON.parse(upMsgs[0])).toEqual({ type: "input_audio_buffer.append", audio: Buffer.from(pcm.buffer).toString("base64") });
+    expect(JSON.parse(upMsgs[1])).toEqual({ type: "input_audio_buffer.commit" });
+    expect(JSON.parse(upMsgs[2])).toEqual({ type: "input_audio_buffer.append", audio: "AQIDBA==" });
     const closed = new Promise((r) => ws.on("close", r));
     for (const c of wssUp.clients) c.close(1000, "bye");
     await closed;
