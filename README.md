@@ -41,7 +41,9 @@ Open the deployed page (sign in if your server asks) → create a session → **
 
 At live events: keep the screen on, don't switch to another app (iOS stops the microphone in the background), and point the phone toward the speakers. Check the venue rules first, since many events prohibit recording.
 
-### Built-in templates
+### Example templates
+
+Added to your templates the first time you open the app. After that they are ordinary templates: edit them, delete them, or bring them back with **Restore examples** on the Templates page.
 
 - **MyGO!!!!!の迷子集会**: BanG Dream! MyGO!!!!! radio show (characters, voice actors, songs, speaker cues)
 - **EXTEND STEP HOOOOPE! 番組イベント2026**: live event of a rookie voice-actor radio show by Bunka Hoso Extend

@@ -9,6 +9,7 @@ import { WebSocket } from "ws";
 import { createApp, createHandler, optsFromEnv, stripApiPrefix, type ServerOpts } from "../server/app";
 import { signSession, sessionKey, COOKIE } from "../server/auth";
 import { redisStore } from "../server/store";
+import { EXAMPLES } from "../src/shared/examples";
 
 interface Seen { path: string; headers: IncomingMessage["headers"]; body: any }
 let seen: Seen[] = [];
@@ -17,8 +18,12 @@ const json = (res: ServerResponse, obj: unknown, status = 200) => { res.writeHea
 
 // 假上游:OpenAI(/v1/...)和 Upstash REST(根路径,body 是命令数组)共用一个
 const hashes = new Map<string, Map<string, string>>();
+const strings = new Map<string, string>();
 function redis(cmd: string[]): unknown {
-  const [op, key, ...rest] = cmd, h = hashes.get(key) || new Map<string, string>();
+  const [op, key, ...rest] = cmd;
+  if (op === "GET") return strings.get(key) ?? null;
+  if (op === "SET") { strings.set(key, rest[0]); return "OK"; }
+  const h = hashes.get(key) || new Map<string, string>();
   hashes.set(key, h);
   if (op === "HSET") { h.set(rest[0], rest[1]); return 1; }
   if (op === "HDEL") return h.delete(rest[0]) ? 1 : 0;
@@ -134,7 +139,8 @@ describe("模板存储", () => {
     const u = await start({ redis: { url: upBase + "/redis", token: "rt" }, dataDir: join(dir, "unused") });
     const h = (user: string) => ({ "Remote-User": user });
     const put = (user: string, id: string, b: unknown) => fetch(u + "/templates/" + id, { method: "PUT", headers: h(user), body: JSON.stringify(b) });
-    const list = async (user: string) => (await (await fetch(u + "/templates", { headers: h(user) })).json()).templates;
+    const EX = new Set(EXAMPLES.map((e) => e.id)); // 第一次列模板时加进来的示例模板另外测
+    const list = async (user: string) => (await (await fetch(u + "/templates", { headers: h(user) })).json()).templates.filter((t: any) => !EX.has(t.id));
     await put("alice", "t1", { name: "A", updatedAt: 2 });
     await put("alice", "t0", { name: "Z", updatedAt: 1 });
     await put("alice", "t1", { name: "A2", updatedAt: 3 });
@@ -145,6 +151,14 @@ describe("模板存储", () => {
     expect((await fetch(u + "/templates/t0", { method: "DELETE", headers: h("alice") })).status).toBe(200);
     expect((await list("alice")).map((t: any) => t.id)).toEqual(["t1"]);
     expect((await (await fetch(u + "/config", { headers: h("alice") })).json()).serverTemplates).toBe(true);
+  });
+  it("Redis:示例模板只加一次,标记存在 tsuji:seeded:<用户>", async () => {
+    const u = await start({ redis: { url: upBase + "/redis", token: "rt" } }), h = { "Remote-User": "carol" };
+    const ids = async () => (await (await fetch(u + "/templates", { headers: h })).json()).templates.map((t: any) => t.id).sort();
+    expect(await ids()).toEqual(EXAMPLES.map((e) => e.id).sort());
+    await fetch(u + "/templates/" + EXAMPLES[0].id, { method: "DELETE", headers: h });
+    expect(await ids()).toEqual([EXAMPLES[1].id]);
+    expect([...strings.keys()].some((k) => /^tsuji:seeded:[0-9a-f]{16}$/.test(k))).toBe(true);
   });
   it("Redis 报错时抛出", async () => {
     await expect(redisStore({ url: upBase + "/redis", token: "bad" }).list("x")).rejects.toThrow("redis: unauthorized");

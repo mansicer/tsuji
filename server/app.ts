@@ -13,6 +13,7 @@ import { translateMessages, toGlossary, TRANSLATE_FORMAT, type TranslateReq, typ
 import { makeRecap } from "../src/shared/recap";
 import { CREATOR_SCHEMA, CREATOR_SYSTEM } from "../src/shared/creator";
 import { LIVE_JUDGE_SCHEMA, liveJudgePrompt, liveJudgeSystem, type JudgeApiGroup, type JudgeApiLine } from "../src/shared/live-judge-prompt";
+import { EXAMPLES } from "../src/shared/examples";
 import { fileStore, redisFromEnv, redisStore, type RedisCfg, type TemplateStore, type Tpl } from "./store";
 import { COOKIE, readCookie, sameSecret, sessionCookie, sessionKey, signSession, verifySession } from "./auth";
 
@@ -57,6 +58,11 @@ export function optsFromEnv(env = process.env): ServerOpts {
 
 /** 带状态码的错误,handler 外层统一转成 { error, ...extra } */
 class HttpError extends Error { constructor(public status: number, msg: string, public extra?: object) { super(msg); } }
+/** 把这个用户还没有的示例模板加进去(按 id 判断) */
+async function addExamples(store: TemplateStore, user: string): Promise<void> {
+  const have = new Set((await store.list(user)).map((x) => x.id)), now = Date.now();
+  for (const [i, ex] of EXAMPLES.entries()) if (!have.has(ex.id)) await store.put(user, { ...ex, scope: "server", updatedAt: now + i });
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const send = (res: ServerResponse, status: number, obj: unknown) => { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(JSON.stringify(obj)); };
 const isHttps = (req: IncomingMessage) => !!(req.socket as TLSSocket).encrypted || String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https";
@@ -167,6 +173,13 @@ function core(o: ServerOpts) {
 
     if (p === "/templates" && m === "GET") {
       if (!store) throw noStore(404);
+      // 第一次列模板时把示例模板加进去;之后它们就是普通模板,删掉的不再自动加回
+      if (!(await store.seeded(user))) { await addExamples(store, user); await store.markSeeded(user); }
+      return send(res, 200, { templates: await store.list(user) });
+    }
+    if (p === "/templates/examples" && m === "POST") { // 恢复示例模板:补上缺的,已有的不动
+      if (!store) throw noStore(409);
+      await addExamples(store, user); await store.markSeeded(user);
       return send(res, 200, { templates: await store.list(user) });
     }
     const tm = p.match(/^\/templates\/([^/]+)$/);

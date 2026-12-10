@@ -64,6 +64,8 @@ export async function logout(): Promise<void> { await call("/logout", { method: 
 // ---------- 模板(存在服务器上的,按用户) ----------
 export async function listTemplates(): Promise<Template[]> { return (await json<{ templates: Template[] }>("/templates")).templates || []; }
 export async function putTemplate(tp: Template): Promise<Template> { return (await json<{ template: Template }>("/templates/" + encodeURIComponent(tp.id), { method: "PUT", body: JSON.stringify(tp) })).template; }
+/** 恢复示例模板(补上缺的),返回补完后的列表 */
+export async function restoreExamples(): Promise<Template[]> { return (await json<{ templates: Template[] }>("/templates/examples", { method: "POST" })).templates || []; }
 export async function deleteTemplate(id: string): Promise<void> { await call("/templates/" + encodeURIComponent(id), { method: "DELETE" }); }
 
 // ---------- 翻译 ----------

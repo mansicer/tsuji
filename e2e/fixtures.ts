@@ -70,6 +70,11 @@ function fakes() {
       return ok({ value: "ek_test" + window.__tokens.length, expires_at: Math.floor(Date.now() / 1000) + 600, url: "wss://api.openai.com/v1/realtime?intent=transcription" });
     }
     if (path === "/templates") return ok({ templates: Object.values(store()) });
+    if (path === "/templates/examples") { // 恢复示例模板:假服务器只放一份,够测按钮
+      const all = store(); all["ex-demo"] ||= { id: "ex-demo", name: "Example", source: "ja", target: "zh-Hans", description: "", style: "", asrPrompt: "", glossary: "", scope: "server" };
+      sessionStorage.setItem("srv.templates", JSON.stringify(all));
+      return ok({ templates: Object.values(all) });
+    }
     const m = path.match(/^\/templates\/(.+)$/);
     if (m) {
       const id = decodeURIComponent(m[1]), all = store();

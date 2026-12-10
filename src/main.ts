@@ -1,5 +1,6 @@
 import "./style.css";
-import { BUILTIN, ASR_MODEL, MT_MODEL, CT_MODEL, VAD, BUILD } from "./config";
+import { ASR_MODEL, MT_MODEL, CT_MODEL, VAD, BUILD } from "./config";
+import { EXAMPLES } from "./shared/examples";
 import * as api from "./api";
 import { parseGlossary } from "./glossary";
 import { fmtClock, subtitleFile } from "./subtitle";
@@ -56,6 +57,7 @@ async function loadConfig(): Promise<void> {
   try {
     const c = await api.getConfig();
     srvUser = c.user || ""; fillModels(c); showAccount(); $("#srvWarn").hidden = true;
+    if (!api.caps.serverTemplates) addLocalExamples(); // 有服务器模板的部署由服务器在第一次列模板时加
     if (!state.running && !fileJob.active) loadSettings(); else showModelHints();
     if (state.view === "tpl") renderHome();
   } catch (e) {
@@ -118,9 +120,18 @@ function fillLangSelects() {
 
 // ---------- 模板 ----------
 // 模板 = { id, name, source, target, description, style, asrPrompt, glossary(文本) }
-// 内置模板随页面更新;改过的内置模板以同 id 存在本机,可恢复内置版本
+// 内置的只有通用(空白)模板:它是「不用模板直接开始」的入口,也是会话找不到模板时的兜底;改过的以同 id 存在本机,可恢复。
+// 示例模板(shared/examples.ts)首次使用时加进用户的模板,之后就是普通模板:有服务器模板的部署由服务器加,没有的加在本机
 const GENERAL: Omit<Template, "name"> = { id: "general", source: "ja", target: "zh-Hans", description: "", style: "", asrPrompt: "", glossary: "" };
-function builtins(): Template[] { return [...(BUILTIN as Template[]), { ...GENERAL, name: t("tpl.blank") }]; }
+function builtins(): Template[] { return [{ ...GENERAL, name: t("tpl.blank") }]; }
+/** 把本机还没有的示例模板加进本机模板。force = 用户点了「恢复示例模板」;否则只在第一次加(删掉的不再自动加回) */
+function addLocalExamples(force = false): void {
+  if (!force && store.get("examplesSeeded", null)) return;
+  const have = new Set(allTemplates().map((x) => x.id)), now = Date.now();
+  const add: Template[] = EXAMPLES.filter((e) => !have.has(e.id)).map((e, i) => ({ ...e, updatedAt: now + i }));
+  if (add.length) store.set("templates", JSON.stringify(userTemplates().concat(add)));
+  store.set("examplesSeeded", "1");
+}
 // 用户模板分两处:本机(localStorage templates,含改过的内置模板)和服务器(本机缓存在 srvTemplates,启动时刷新)
 function userTemplates(): Template[] { return store.json("templates", []); }
 function srvTemplates(): Template[] { return api.caps.serverTemplates ? store.json("srvTemplates", []) : []; } // 部署没有服务器模板时全按本机处理
@@ -984,6 +995,13 @@ function exportTemplate(tp: Template): void {
     JSON.stringify({ format: "tsuji-template", version: 1, template: { id, name, source, target, description, style, asrPrompt, spkNotes, glossary, ...(voices ? { voices } : {}) } }, null, 2), "application/json");
 }
 $("#importTpl").onclick = () => $("#importFile").click();
+$("#restoreEx").onclick = async () => {
+  try {
+    if (api.caps.serverTemplates) { srvGen++; setSrvTemplates((await api.restoreExamples()).map((x) => ({ ...x, scope: "server" }))); }
+    else addLocalExamples(true);
+    renderHome(); flashBtn($("#restoreEx"), t("home.exRestored"));
+  } catch (e) { console.error(e); flash(t("flash.tplSave") + (e as Error).message); }
+};
 $("#importFile").onchange = async (e: Event) => {
   const input = e.target as HTMLInputElement, f = input.files![0]; input.value = "";
   if (!f) return;
