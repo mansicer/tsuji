@@ -34,25 +34,25 @@ function fakeFetch(reply: (n: number) => Reply) {
     const r = reply(n);
     if (r === "hang") await new Promise<void>((res) => { release = res; });
     if (r === "http500") return { ok: false, status: 500, text: async () => "boom", json: async () => ({}) };
-    const content = r === "badjson" ? "{not json" : JSON.stringify(r === "hang" ? { groups: [] } : r);
-    return { ok: true, status: 200, text: async () => content, json: async () => ({ choices: [{ message: { content } }], usage: { prompt_tokens: 500, completion_tokens: 50 } }) };
+    const result = r === "hang" ? { groups: [] } : r;
+    return { ok: true, status: 200, text: async () => "", json: async () => { if (r === "badjson") throw new SyntaxError("bad json"); return { result, usage: [{ model: "gpt-6.1-sol", usage: { prompt_tokens: 500, completion_tokens: 50 } }] }; } };
   });
   return { fn, bodies, at, release: () => release?.() };
 }
 const none = (): Reply => ({ groups: [] });
 
 const cfg = (people: { src: string; reading?: string; tgt?: string }[] = []): LiveJudgeCfg => ({
-  ctModel: "gpt-6.1-sol", apiBase: "https://api.test/v1", tpl: { description: "A radio show.", spkNotes: "Alice hosts." },
+  ctModel: "gpt-6.1-sol", tpl: { description: "A radio show.", spkNotes: "Alice hosts." },
   glossary: { people: people.map((p) => ({ src: p.src, reading: p.reading || "", tgt: p.tgt || "", notes: "" })) },
 });
 let cost: ReturnType<typeof vi.fn<(model: string, u: unknown) => void>>;
 function start(api: LiveJudgeApi, f: ReturnType<typeof fakeFetch>, c = cfg()) {
   cost = vi.fn<(model: string, u: unknown) => void>();
-  startLiveJudge({ api: () => api, cfg: () => c, apiHeaders: () => ({ "Content-Type": "application/json" }), addMtCost: cost, fetch: f.fn as unknown as typeof fetch });
+  startLiveJudge({ api: () => api, cfg: () => c, addMtCost: cost, fetch: f.fn as unknown as typeof fetch });
 }
 const adv = (ms: number) => vi.advanceTimersByTimeAsync(ms);
-const user = (b: any): string => b.messages[1].content;
-const sys = (b: any): string => b.messages[0].content;
+// 请求体是结构化的(提示词由服务器拼);按服务器的拼法还原 user 消息来检查
+const user = (b: any): string => liveJudgePrompt({ ctModel: b.model, tpl: b.tpl, glossary: { people: b.people } }, b.groups, b.lines, b.ctx);
 
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(T0); });
 afterEach(() => { stopLiveJudge(); vi.useRealTimers(); });
@@ -183,7 +183,7 @@ describe("live judge loop", () => {
     expect(nw).toContain("[B] line 1\n[A] line 2\n[B] line 3\n[A] line 4");
     expect(user(f.bodies[0])).not.toContain("Earlier lines");
     expect(u).toContain("- A: 30 s of speech, unnamed");
-    expect(f.bodies[1]).toMatchObject({ model: "gpt-6.1-sol", reasoning_effort: LIVE_JUDGE.effort, response_format: { type: "json_schema" } });
+    expect(f.bodies[1]).toMatchObject({ model: "gpt-6.1-sol", effort: LIVE_JUDGE.effort, tpl: { description: "A radio show.", spkNotes: "Alice hosts." } });
   });
 
   it("evidence 映射来源:intro/called → gpt-evidence,context → gpt-guess,none/null 不提", async () => {
@@ -205,7 +205,7 @@ describe("live judge loop", () => {
     await adv(0);
     expect(user(f.bodies[0])).toContain("- A: 30 s of speech, name: Alice (named by user), locked");
     expect(user(f.bodies[0])).toContain("[A: Alice] line 0");
-    expect(sys(f.bodies[0])).toContain("Never rename a group marked \"locked\"");
+    expect(f.bodies[0].groups[0]).toMatchObject({ letter: "A", name: "Alice", src: "manual" });
     expect(st.proposals[0]).toEqual([{ id: 1, name: "Bob", src: "gpt-evidence" }]);
     expect(st.groups[0]).toMatchObject({ name: "Alice", src: "manual" });
   });

@@ -39,10 +39,9 @@ async function fakeJudge(page: Page) {
     const w = window as any, prev = window.fetch; w.__judge = [];
     window.fetch = async (url, opt) => {
       const b = opt && typeof opt.body === "string" ? JSON.parse(opt.body) : null;
-      if (String(url).includes("/chat/completions") && b?.response_format?.json_schema?.name === "speakers") {
-        w.__judge.push(b.messages[1].content);
-        const content = JSON.stringify({ groups: [], lines: [] });
-        return new Response(JSON.stringify({ choices: [{ message: { content } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }), { status: 200 });
+      if (String(url).includes("/api/speakers/judge")) {
+        w.__judge.push(b.input);
+        return new Response(JSON.stringify({ output: { groups: [], lines: [] }, usage: [{ model: b.model, usage: { prompt_tokens: 1, completion_tokens: 1 } }] }), { status: 200 });
       }
       return prev(url, opt);
     };
@@ -132,10 +131,10 @@ test("file session: voices are grouped, saved to the template and recognised in 
   for (const nm of ["Kal", "Awb", "Slt"]) expect(metas.filter((m) => m.includes(nm))).toHaveLength(1);
   // 对上的名字和这一组实际的声音一致
   for (const [v, lab] of Object.entries(s2.label)) expect(metas[Number(lab.replace(/\D/g, "")) - 1]).toContain(NAMES[v]);
-  const judge2 = await page.evaluate(() => (window as any).__judge[1] as string);
-  const hits = judge2.match(/voice library match: (Kal|Awb|Slt) \(cosine [\d.]+\)/g);
+  const judge2 = await page.evaluate(() => (window as any).__judge[1]);
+  const hits = judge2.groups.filter((g: any) => g.lib).map((g: any) => g.lib.name).sort();
   console.log("library:", hits);
-  expect(hits).toHaveLength(3);
+  expect(hits).toEqual(["Awb", "Kal", "Slt"]);
   expect(errors).toEqual([]);
 });
 
