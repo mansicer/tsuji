@@ -6,3 +6,5 @@ public/models/
 .env.selfhost
 test-results/
 playwright-report/
+dist-server/
+data/
