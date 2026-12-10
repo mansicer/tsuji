@@ -6,6 +6,7 @@ import { getUiLang, t, srcName, tgtName } from "./i18n";
 import { store, idb } from "./storage";
 import { parseGlossary } from "./glossary";
 import { fmtClock } from "./subtitle";
+import { updateAsr } from "./api";
 import type { SavedLine } from "./linestore";
 import { fmtBytes, recPrefix } from "./live-record";
 
@@ -85,7 +86,7 @@ export function refreshTemplate(): void {
   $("#srcLang").value = cfg.tpl.source; $("#tgtLang").value = cfg.tpl.target;
   $("#curTplName").textContent = state.curSess ? t("set.sessCur", { name: state.curSess.name }) + "\n" + t("set.curTpl", { name: tp.name }) : t("set.sessNone");
   $("#langSec .two").hidden = $("#editCurTpl").hidden = !state.curSess;
-  if (state.running && state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({ type: "session.update", session: d.sessionConfig() }));
+  if (state.running && state.ws && state.ws.readyState === 1) updateAsr(state.ws, d.sessionConfig());
   if (state.view === "live" && state.curSess) $("#title").textContent = state.curSess.name;
 }
 function deleteSession(id: string): void {

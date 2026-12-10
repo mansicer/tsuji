@@ -465,3 +465,10 @@ body.filemode #lspkBar, body.filemode #lspkSaveBox, body.nospk #lspkBar, body.no
 #secSpk { scroll-margin-top: 72px; }
 footer { position: relative; z-index: 2; }
 footer > * { min-width: 0; } /* grid 子项默认按内容撑宽:不换行的说明文字会把整个底部栏撑出屏幕 */ /* 字幕区里有 opacity / z-index 的元素(变淡的旧行、说话人标签)不能盖住底部栏 */
+
+/* 登录框:部署用密码登录(caps.login)且没登录时盖在页面上 */
+#login { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: 16px; background: color-mix(in srgb, var(--bg) 70%, transparent); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
+#login .card { width: min(380px, 100%); gap: 12px; padding: 20px; box-shadow: 0 12px 40px rgba(0, 0, 0, .18); }
+#login h2 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 8px; }
+#loginErr { color: var(--bad); }
+#logoutBox { align-items: center; justify-content: space-between; }

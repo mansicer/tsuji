@@ -43,6 +43,29 @@ function fillModels(c: api.ServerConfig): void {
   }
   Object.assign(DEF, c.defaults || {});
 }
+// ---------- 登录(caps.login:部署用访问密码登录;自托管由反代登录,不显示) ----------
+let srvUser = "";
+function showAccount(): void { $("#logoutBox").hidden = !api.caps.login; $("#whoami").textContent = srvUser ? t("set.whoami", { name: srvUser }) : ""; }
+/** 任何请求得到 401 + login 时弹出;已经开着就不动 */
+function showLogin(): void {
+  if (!$("#login").hidden) return;
+  $("#loginErr").hidden = true; $("#loginName").value = store.get("loginName", ""); $("#login").hidden = false; $("#loginPw").focus();
+}
+/** 取服务器配置(模型列表、部署能力),再同步服务器模板(先要知道这个部署有没有) */
+async function loadConfig(): Promise<void> {
+  try {
+    const c = await api.getConfig();
+    srvUser = c.user || ""; fillModels(c); showAccount();
+    if (!state.running && !fileJob.active) loadSettings(); else showModelHints();
+    if (state.view === "tpl") renderHome();
+  } catch (e) {
+    console.warn("server config unavailable", e);
+    const err = e as api.ApiError;
+    if (err.login) return; // 登录框已经弹出,登录后再取
+    if (err.status === 401) flash(t("status.authBad"));
+  }
+  void syncTemplates();
+}
 
 // 滑动条刻度:每项列出带数字的主刻度,默认值高亮;点刻度直接跳到该值
 const TICKS: Record<string, number[]> = {
@@ -83,6 +106,7 @@ function applyI18n() {
   fillLangSelects();
   document.querySelectorAll<HTMLElement>("section.sess h3").forEach((h) => (h.dataset.chip = t("set.sessChip")));
   $("#buildVer").textContent = t("set.ver", { v: BUILD });
+  showAccount();
 }
 
 function fillLangSelects() {
@@ -97,7 +121,7 @@ const GENERAL: Omit<Template, "name"> = { id: "general", source: "ja", target: "
 function builtins(): Template[] { return [...(BUILTIN as Template[]), { ...GENERAL, name: t("tpl.blank") }]; }
 // 用户模板分两处:本机(localStorage templates,含改过的内置模板)和服务器(本机缓存在 srvTemplates,启动时刷新)
 function userTemplates(): Template[] { return store.json("templates", []); }
-function srvTemplates(): Template[] { return store.json("srvTemplates", []); }
+function srvTemplates(): Template[] { return api.caps.serverTemplates ? store.json("srvTemplates", []) : []; } // 部署没有服务器模板时全按本机处理
 function setSrvTemplates(list: Template[]): void { store.set("srvTemplates", JSON.stringify(list)); }
 let srvGen = 0; // 本机改过服务器模板就加一:之前发出的列表请求结果作废,免得旧列表盖掉刚改的
 function allTemplates(): Template[] {
@@ -111,7 +135,7 @@ function getTemplate(id: string): Template | undefined { return allTemplates().f
 function putTemplate(tp: Template): void {
   const prev = getTemplate(tp.id), voices = tp.voices !== undefined ? tp.voices : prev && prev.voices; // 编辑模板时草稿里没有声纹库,沿用原来的
   const isB = builtins().some((b) => b.id === tp.id);
-  const scope = isB ? "local" : tp.scope || (prev && prev.scope) || "local";
+  const scope = isB || !api.caps.serverTemplates ? "local" : tp.scope || (prev && prev.scope) || "local";
   const clean: Template = { ...(voices && Object.keys(voices).length ? { voices } : {}), id: tp.id, name: tp.name, source: tp.source, target: tp.target, description: tp.description || "", style: tp.style || "", asrPrompt: tp.asrPrompt || "", spkNotes: tp.spkNotes || "", glossary: tp.glossary || "", updatedAt: Date.now() };
   if (scope === "server") {
     srvGen++; setSrvTemplates(srvTemplates().filter((x) => x.id !== tp.id).concat({ ...clean, scope: "server" }));
@@ -134,6 +158,7 @@ function removeTemplate(id: string): void {
 }
 /** 启动时从服务器取模板列表;失败就继续用缓存 */
 async function syncTemplates(): Promise<void> {
+  if (!api.caps.serverTemplates) return;
   const g = srvGen;
   try {
     const list = await api.listTemplates();
@@ -436,12 +461,31 @@ setInterval(() => {
     state.ws.send(JSON.stringify({ type: "input_audio_buffer.commit" })); liveAudio.forced();
   }
 }, 100);
+let asrGen = 0; // 每次连接 / 停止加一:令牌还没拿到时停止或重连,旧的结果作废
+/** 拿不到识别令牌(token 模式):没登录或请求有误就停,网络或服务器暂时出错就过一会儿重试 */
+function asrFail(e: unknown, retry: () => void, giveUp: (msg: string) => void): void {
+  console.warn("asr token", e);
+  const st = (e as api.ApiError).status;
+  if (st && st < 500 && st !== 429) giveUp(st === 401 ? t("status.authBad") : (e as Error).message);
+  else retry();
+}
 function connect() {
   setStatus("status.connecting", "warn");
-  state.ws = new WebSocket(api.asrUrl(cfg.asrModel)); // 服务器转发到 Realtime,密钥在服务器上
-  liveUncommitted = false; wsSending = false;
-  state.ws.onopen = () => { state.ws!.send(JSON.stringify({ type: "session.update", session: sessionConfig() })); setStatus("status.listening", "on"); showLat(); };
-  state.ws.onmessage = (ev) => {
+  liveUncommitted = false; wsSending = false; speechSince = 0;
+  const gen = ++asrGen;
+  api.openAsr(cfg.asrModel, sessionConfig()).then((ws) => {
+    if (gen !== asrGen || !state.running) { ws.close(); return; }
+    bindWs(ws);
+  }, (e) => {
+    if (gen !== asrGen || !state.running) return;
+    asrFail(e, () => { setStatus("status.reconnect", "err"); clearTimeout(reconnectTimer); reconnectTimer = setTimeout(() => state.running && connect(), 1500); },
+      (msg) => { stop(); setStatus("status.paused", "err"); flash(t("flash.asr") + msg); });
+  });
+}
+function bindWs(ws: WebSocket) {
+  state.ws = ws; // relay:服务器转发到 Realtime;token:直连 OpenAI。密钥都在服务器上
+  ws.onopen = () => { api.updateAsr(ws, sessionConfig()); setStatus("status.listening", "on"); showLat(); };
+  ws.onmessage = (ev) => {
     let m: any; try { m = JSON.parse(ev.data); } catch { return; } // 服务端事件的 JSON,字段随 type 变
     const tm = isStreamingAsr() ? null : liveAudio.event(m); // item 起止时间(音频时钟)
     // 强制断句:持续噪声/背景音乐下 server VAD 一直认为在说话,一句话要等很久才出
@@ -470,15 +514,14 @@ function connect() {
       if (/api key|auth|unauthorized|invalid_api_key/i.test(msg)) { stop(); setStatus("status.authBad", "err"); }
     }
   };
-  speechSince = 0;
-  state.ws.onclose = (ev) => {
-    if (!state.running) return;
+  ws.onclose = (ev) => {
+    if (!state.running || state.ws !== ws) return;
     setStatus("status.reconnect", "err");
     console.warn("ws closed", ev.code, ev.reason);
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(() => state.running && connect(), 1500);
   };
-  state.ws.onerror = () => {};
+  ws.onerror = () => {};
 }
 // 状态:key 是 I18N 键,extra 是附加的原样文字(增益倍数等)
 let statusKey = "status.idle", statusKind = "", statusExtra = "";
@@ -556,7 +599,7 @@ async function start() {
 function stop() {
   state.running = false;
   speechSince = 0;
-  clearTimeout(reconnectTimer);
+  clearTimeout(reconnectTimer); asrGen++;
   if (liveBuf) liveFlush();
   stopLiveJudge();
   liveSpkStop(); // 先把还在排队的句子的音频切出来
@@ -774,10 +817,22 @@ async function fileStart() {
   fileJob.from = fileJob.pos = Math.min(ss.progress || 0, fileJob.total); fileJob.items = {}; fileJob.pending = 0; fileJob.forcedAt = []; fileJob.commitEnd = null; fileJob.lastEnd = fileJob.from; fileJob.speakFrom = null; fileJob.phase = "run";
   fileConnect(ss);
 }
+let fileGen = 0; // 同 asrGen:暂停后马上继续时,上一次还没拿到的令牌作废
 function fileConnect(ss: Session): void {
-  const ws2 = (fileJob.ws = new WebSocket(api.asrUrl("gpt-transcribe"))); // 文件固定用 gpt-transcribe(见 fileConfig)
+  const J = fileJob, c = fileConfig(), g = ++fileGen, stale = () => g !== fileGen || !J.active || state.curSess !== ss;
+  api.openAsr("gpt-transcribe", c).then((ws2) => { // 文件固定用 gpt-transcribe(见 fileConfig)
+    if (stale()) { ws2.close(); return; }
+    fileBind(ws2, ss, c);
+  }, (e) => {
+    if (stale()) return;
+    const pause = (msg: string) => { J.err = msg; filePause(true); };
+    asrFail(e, () => pause(t("status.reconnect")), pause);
+  });
+}
+function fileBind(ws2: WebSocket, ss: Session, c: ReturnType<typeof fileConfig>): void {
   const J = fileJob, off = J.from; // 转写会话里的 audio_*_ms 从本次连接开始送的第一帧算起
-  ws2.onopen = () => { ws2.send(JSON.stringify({ type: "session.update", session: fileConfig() })); J.t0 = performance.now(); J.lastEvt = performance.now(); filePump(ws2, ss); };
+  J.ws = ws2;
+  ws2.onopen = () => { api.updateAsr(ws2, c); J.t0 = performance.now(); J.lastEvt = performance.now(); filePump(ws2, ss); };
   ws2.onmessage = (ev) => {
     let m: any; try { m = JSON.parse(ev.data); } catch { return; } // 服务端事件的 JSON
     J.lastEvt = performance.now();
@@ -900,7 +955,7 @@ function renderHome() {
     const g = parseGlossary(tp.glossary);
     const h = el("h3", { textContent: tp.name });
     if (tp.builtin) h.append(el("span", { className: "tag", textContent: t(tp.modified ? "card.modified" : "card.builtin") }));
-    else h.append(el("span", { className: "tag scope", textContent: t(tp.scope === "server" ? "card.server" : "card.local") }));
+    else if (api.caps.serverTemplates) h.append(el("span", { className: "tag scope", textContent: t(tp.scope === "server" ? "card.server" : "card.local") }));
     if (state.curSess && state.curSess.tplId === tp.id) h.append(el("span", { className: "tag", textContent: t("card.current") }));
     const btn = (key: string, fn: () => void, primary: boolean, icon: string) => el("button", { className: "btn" + (primary ? " primary" : "") + " i-" + icon, textContent: t(key), onclick: fn });
     const btns = el("div", { className: "btns" },
@@ -963,7 +1018,7 @@ $("#closeSettings").onclick = () => {
   // 语言只改当前会话,不动模板
   if (state.curSess && ($("#srcLang").value !== state.curSess.source || $("#tgtLang").value !== state.curSess.target)) { state.curSess.source = $("#srcLang").value; state.curSess.target = $("#tgtLang").value; saveSessions(); refreshTemplate(); }
   $("#settings").hidden = true;
-  if (state.running && state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({ type: "session.update", session: sessionConfig() }));
+  if (state.running && state.ws && state.ws.readyState === 1) api.updateAsr(state.ws, sessionConfig());
   if (state.view === "home") renderSessions();
   if (state.view === "tpl") renderHome();
   if (state.view === "live") showEmptyHint();
@@ -1030,8 +1085,26 @@ if (store.get("lines", null) && !store.get("lines.hoooope-2026", null)) store.se
 buildTicks();
 applyI18n();
 // 服务器的模型列表和模板:不等,到了再刷新;取不到就用页面里的默认选项和本机缓存
-api.getConfig().then((c) => { fillModels(c); if (!state.running && !fileJob.active) loadSettings(); else showModelHints(); }).catch((e) => console.warn("server config unavailable", e));
-void syncTemplates();
+api.setLoginHandler(showLogin);
+$("#loginForm").onsubmit = async (e: Event) => {
+  e.preventDefault();
+  const b = $("#loginGo"), name = $("#loginName").value.trim();
+  b.disabled = true; b.textContent = t("login.busy");
+  try {
+    await api.login($("#loginPw").value, name || undefined);
+    store.set("loginName", name || null); $("#loginPw").value = ""; $("#login").hidden = true;
+    await loadConfig();
+  } catch (err) {
+    $("#loginErr").textContent = (err as api.ApiError).status === 401 ? t("login.bad") : t("login.fail") + (err as Error).message; $("#loginErr").hidden = false;
+  } finally { b.disabled = false; b.textContent = t("login.go"); }
+};
+// 退出:服务器模板按名字存,本机缓存也清掉;刷新后 /config 401,弹登录框
+$("#logout").onclick = async () => {
+  if (state.running) stop();
+  await api.logout().catch((e) => console.warn(e));
+  store.set("srvTemplates", null); store.set("srvCaps", null); location.reload();
+};
+void loadConfig();
 await loadLineStore();
 migrateToSessions();
 useSession(store.get("curSession", null));
