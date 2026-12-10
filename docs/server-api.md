@@ -47,6 +47,8 @@ Defaults: asr `gpt-live-transcribe`, mt `gpt-6-luna`, ct `gpt-6.1-sol`, mtEffort
 
 `Template` is the type in `src/state.ts` plus `scope?: "server" | "local"` (missing = local). Voice libraries (`voices`) are stored with the template. Storage: `DATA_DIR/users/<first 16 hex of sha256(user)>/templates.json`, written atomically. Builtin templates are not stored on the server.
 
+Example templates (`src/shared/examples.ts`): the first `GET /templates` for a user adds them to that user's templates and records that it did (file store: `seeded` in `templates.json`; Redis: key `tsuji:seeded:<user hash>`). From then on they are ordinary templates and deleted ones are not added again. `POST /templates/examples` adds back the missing ones and returns `{ templates }`. On deployments without server templates the page adds them to the device instead.
+
 ### `POST /translate`
 Request: `{ model, effort?, tpl: { name, source, target, description, style, asrPrompt, glossary }, memo: string[], context: { src, tgt }[], segments: { id: number, asr: string }[] }`
 The server builds exactly the prompt the client used to build (`SYSTEM` + `SCHEMA` from `prompts.ts`, the "Running notes / Recent context / New ASR segments" user message), calls `TEXT_API/chat/completions` with a 30 s timeout.

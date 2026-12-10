@@ -1,4 +1,5 @@
 // Tsuji 服务器:起一个假上游(HTTP + Realtime WebSocket),逐个接口验证转发、提示词、usage 和权限
+import { EXAMPLES } from "../src/shared/examples";
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -67,7 +68,8 @@ describe("config 和权限", () => {
 describe("模板", () => {
   it("增改删,按用户隔离", async () => {
     const put = (u: string, id: string, b: unknown) => fetch(base + "/templates/" + id, { method: "PUT", headers: as(u), body: JSON.stringify(b) });
-    const list = async (u: string) => (await (await fetch(base + "/templates", { headers: as(u) })).json()).templates;
+    const EX = new Set(EXAMPLES.map((e) => e.id)); // 第一次列模板时加进来的示例模板在下一个用例里测
+    const list = async (u: string) => (await (await fetch(base + "/templates", { headers: as(u) })).json()).templates.filter((t: any) => !EX.has(t.id));
     const r = await (await put("alice", "t1", { name: "A", source: "ja", target: "zh-Hans", glossary: "" })).json();
     expect(r.template).toMatchObject({ id: "t1", name: "A", scope: "server" });
     expect(typeof r.template.updatedAt).toBe("number");
@@ -78,6 +80,24 @@ describe("模板", () => {
     expect((await fetch(base + "/templates/t1", { method: "DELETE", headers: as("alice") })).status).toBe(200);
     expect(await list("alice")).toEqual([]);
     expect((await fetch(base + "/templates")).status).toBe(401);
+  });
+  it("示例模板:第一次列模板时加进来,之后是普通模板(能改能删),删掉的不自动加回,可以恢复", async () => {
+    const h = as("dave"), ids = async () => (await (await fetch(base + "/templates", { headers: h })).json()).templates.map((t: any) => t.id).sort();
+    const all = EXAMPLES.map((e) => e.id).sort();
+    const first = (await (await fetch(base + "/templates", { headers: h })).json()).templates;
+    expect(first.map((t: any) => t.id).sort()).toEqual(all);
+    expect(first.every((t: any) => t.scope === "server" && typeof t.updatedAt === "number" && t.glossary)).toBe(true);
+    // 改一个、删一个
+    await fetch(base + "/templates/" + all[0], { method: "PUT", headers: h, body: JSON.stringify({ name: "mine" }) });
+    await fetch(base + "/templates/" + all[1], { method: "DELETE", headers: h });
+    expect(await ids()).toEqual([all[0]]);
+    // 恢复:补上删掉的,改过的不动
+    const back = (await (await fetch(base + "/templates/examples", { method: "POST", headers: h })).json()).templates;
+    expect(back.map((t: any) => t.id).sort()).toEqual(all);
+    expect(back.find((t: any) => t.id === all[0]).name).toBe("mine");
+    // 先存过模板、还没列过的用户,第一次列时也会加上示例
+    await fetch(base + "/templates/own", { method: "PUT", headers: as("erin"), body: JSON.stringify({ name: "own" }) });
+    expect((await (await fetch(base + "/templates", { headers: as("erin") })).json()).templates.map((t: any) => t.id).sort()).toEqual([...all, "own"].sort());
   });
 });
 

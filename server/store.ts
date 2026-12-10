@@ -8,6 +8,9 @@ export interface TemplateStore {
   list(user: string): Promise<Tpl[]>;
   put(user: string, tp: Tpl): Promise<void>;
   del(user: string, id: string): Promise<void>;
+  /** 这个用户有没有加过示例模板(加过以后删掉的不再自动加回) */
+  seeded(user: string): Promise<boolean>;
+  markSeeded(user: string): Promise<void>;
 }
 export interface RedisCfg { url: string; token: string }
 
@@ -16,19 +19,20 @@ const userHash = (user: string) => createHash("sha256").update(user).digest("hex
 /** DATA_DIR/users/<sha256(user) 前 16 位>/templates.json,写临时文件再改名 */
 export function fileStore(dataDir: string): TemplateStore {
   const file = (user: string) => join(dataDir, "users", userHash(user), "templates.json");
-  async function load(user: string): Promise<Tpl[]> {
-    try { const j = JSON.parse(await readFile(file(user), "utf8")); return Array.isArray(j.templates) ? j.templates : []; }
-    catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
+  async function read(user: string): Promise<{ templates: Tpl[]; seeded: boolean }> {
+    try { const j = JSON.parse(await readFile(file(user), "utf8")); return { templates: Array.isArray(j.templates) ? j.templates : [], seeded: !!j.seeded }; }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return { templates: [], seeded: false }; throw e; }
   }
+  const load = async (user: string) => (await read(user)).templates;
   // 同一用户的写入排队,免得两个并发请求互相覆盖
   const queues = new Map<string, Promise<unknown>>();
-  function edit(user: string, fn: (list: Tpl[]) => void): Promise<void> {
+  function edit(user: string, fn: (list: Tpl[]) => void, seeded = false): Promise<void> {
     const run = (queues.get(user) || Promise.resolve()).catch(() => {}).then(async () => {
-      const list = await load(user), f = file(user);
+      const cur = await read(user), list = cur.templates, f = file(user);
       fn(list);
       await mkdir(join(f, ".."), { recursive: true });
       const tmp = `${f}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-      await writeFile(tmp, JSON.stringify({ templates: list }));
+      await writeFile(tmp, JSON.stringify({ templates: list, ...(cur.seeded || seeded ? { seeded: true } : {}) }));
       await rename(tmp, f);
     });
     queues.set(user, run);
@@ -38,6 +42,8 @@ export function fileStore(dataDir: string): TemplateStore {
     list: load,
     put: (user, tp) => edit(user, (list) => { const i = list.findIndex((x) => x.id === tp.id); if (i >= 0) list[i] = tp; else list.push(tp); }),
     del: (user, id) => edit(user, (list) => { const i = list.findIndex((x) => x.id === id); if (i >= 0) list.splice(i, 1); }),
+    seeded: async (user) => (await read(user)).seeded,
+    markSeeded: (user) => edit(user, () => {}, true),
   };
 }
 
@@ -59,6 +65,8 @@ export function redisStore(cfg: RedisCfg): TemplateStore {
     },
     async put(user, tp) { await cmd("HSET", key(user), tp.id, JSON.stringify(tp)); },
     async del(user, id) { await cmd("HDEL", key(user), id); },
+    async seeded(user) { return (await cmd("GET", "tsuji:seeded:" + userHash(user))) != null; },
+    async markSeeded(user) { await cmd("SET", "tsuji:seeded:" + userHash(user), "1"); },
   };
 }
 

@@ -1,5 +1,5 @@
 // 不同部署方式(docs/server-api.md「Deployment modes」):密码登录、识别直连 OpenAI(token 模式)、没有服务器模板
-import { test, expect, openApp, useConfig, start, say, translated, lines } from "./fixtures";
+import { test, expect, openApp, reload, useConfig, start, say, translated, lines } from "./fixtures";
 
 test("password login: 401 shows the login dialog, signing in makes the app usable, sign out returns to it", async ({ page }) => {
   await useConfig(page, { password: "pw" });
@@ -119,4 +119,34 @@ test("服务器没配置登录方式:页面上一直留着说明,不弹登录框
   await expect(page.locator("#srvWarn")).toBeVisible();
   await expect(page.locator("#srvWarnText")).toContainText("ACCESS_PASSWORD");
   await expect(page.locator("#login")).toBeHidden();
+});
+
+test("示例模板是普通模板:没有服务器模板时加在本机,能删,删了不自动加回,可以恢复", async ({ page }) => {
+  await useConfig(page, { serverTemplates: false });
+  await openApp(page);
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await page.click("#toTpl");
+  const cards = page.locator("#tplList .card");
+  await expect(cards).toHaveCount(3); // 通用 + 两个示例
+  const ex = cards.filter({ hasText: "MyGO" });
+  await expect(ex.locator(".tag", { hasText: /Built-in|内置/ })).toHaveCount(0);
+  const del = ex.locator(".btn.i-trash");
+  await del.click(); await del.click();
+  await expect(cards).toHaveCount(2);
+  await reload(page); // 刷新后还停在模板页
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await expect(cards).toHaveCount(2);
+  await page.click("#restoreEx");
+  await expect(cards).toHaveCount(3);
+  // 通用模板仍是内置的,不能删
+  await expect(cards.filter({ has: page.locator(".tag", { hasText: /Built-in|内置/ }) }).locator(".btn.i-trash")).toHaveCount(0);
+});
+
+test("有服务器模板时,恢复示例模板走服务器", async ({ page }) => {
+  await openApp(page);
+  await page.waitForFunction(() => window.__api.includes("GET /templates"));
+  await page.click("#toTpl");
+  await page.click("#restoreEx");
+  await expect(page.locator("#tplList .card", { hasText: "Example" })).toHaveCount(1);
+  expect(await page.evaluate(() => window.__api.includes("POST /templates/examples"))).toBe(true);
 });
