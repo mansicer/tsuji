@@ -1,11 +1,11 @@
-// 翻译流水线(OpenAI Chat Completions)和按会话存的翻译记忆。
+// 翻译流水线(服务器 /translate,提示词在服务器上拼)和按会话存的翻译记忆。
 // 队列 queue / 上下文 history、生成代数(sessKey / curGen)、renderLine、延迟和费用显示都还在 main.ts(别的功能也用),
 // 启动时由 initTranslate 注入
-import { applyMemo, memoPrompt, type MemoOps } from "./memo";
+import { applyMemo, type MemoOps } from "./memo";
 import { patchTranslations } from "./linestore";
 import { store } from "./storage";
-import { t, srcName, tgtName } from "./i18n";
-import { SYSTEM, SCHEMA } from "./prompts";
+import { t } from "./i18n";
+import * as api from "./api";
 import type { Usage } from "./cost";
 import { state, cfg, lines, type Line, type Session } from "./state";
 import { $, el, flash } from "./dom";
@@ -50,27 +50,17 @@ export async function pumpTranslate(): Promise<void> {
   const batch = queue.splice(0, 6);
   const tplId = cfg.tpl.id, ss = state.curSess, key = sessKey(ss), gen = curGen(key);
   try {
-    const ctx = history.slice(-8).map((l) => `${l.src} → ${l.tgt}`).join("\n") || "(none)";
-    const user = `Running notes:\n${memoPrompt(state.memo)}\n\nRecent context (already translated, reference only):\n${ctx}\n\nNew ASR segments:\n` + JSON.stringify(batch.map((l) => ({ id: l.id, asr: l.raw })));
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 30000);
-    const mtStart = performance.now();
-    const res = await fetch(cfg.apiBase + "/chat/completions", {
-      method: "POST", signal: ctl.signal,
-      headers: apiHeaders(),
-      body: JSON.stringify({
-        model: cfg.mtModel, ...effort(),
-        messages: [{ role: "system", content: SYSTEM(cfg, srcName(cfg.tpl.source, "en"), tgtName(cfg.tpl.target, "en")) }, { role: "user", content: user }],
-        response_format: { type: "json_schema", json_schema: { name: "subtitles", strict: true, schema: SCHEMA } },
-      }),
-    });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error(`${res.status}: ${(await res.text()).slice(0, 200)}`);
-    const data = await res.json();
-    addMtCost(cfg.mtModel, data.usage);
+    const timer = setTimeout(() => ctl.abort(), 35000); // 服务器那边 30 秒超时,这里多留一点
+    const mtStart = performance.now(), model = cfg.mtModel;
+    const data = await api.translate({
+      model, ...(cfg.mtEffort ? { effort: cfg.mtEffort } : {}), tpl: tplText(), memo: state.memo,
+      context: history.slice(-8).map((l) => ({ src: l.src, tgt: l.tgt })), segments: batch.map((l) => ({ id: l.id, asr: l.raw })),
+    }, ctl.signal).finally(() => clearTimeout(timer));
+    for (const u of data.usage || []) addMtCost(u.model || model, u.usage);
     lat.mt = performance.now() - mtStart; mtHist.push(lat.mt); if (mtHist.length > 10) mtHist.shift();
     lat.mtAvg = mtHist.reduce((a, b) => a + b, 0) / mtHist.length; showLat();
-    const out: { items?: { id: number; src: string; tgt: string }[]; memory?: Partial<MemoOps> } = JSON.parse(data.choices[0].message.content), items = out.items || [];
+    const out: { items?: { id: number; src: string; tgt: string }[]; memory?: Partial<MemoOps> } = data, items = out.items || [];
     if (curGen(key) !== gen) return; // 翻译途中这个会话被清空、重新处理或删除了
     if (ss !== state.curSess || !lines.includes(batch[0])) { // 翻译途中切走了会话:结果写回原会话,别混进当前会话的上下文
       if (ss) setMemo(applyMemo(getMemo(ss), out.memory), ss);
@@ -97,5 +87,8 @@ export async function pumpTranslate(): Promise<void> {
     pumpTranslate();
   }
 }
-export function apiHeaders(): Record<string, string> { return { "Content-Type": "application/json", ...(cfg.apiKey ? { Authorization: "Bearer " + cfg.apiKey } : {}) }; }
-function effort(): { reasoning_effort?: string } { return cfg.mtEffort ? { reasoning_effort: cfg.mtEffort } : {}; }
+/** 发给服务器的模板文字部分(语言按当前会话) */
+export function tplText(): api.TplText {
+  const tp = cfg.tpl;
+  return { name: tp.name, source: tp.source, target: tp.target, description: tp.description || "", style: tp.style || "", asrPrompt: tp.asrPrompt || "", glossary: tp.glossary || "" };
+}

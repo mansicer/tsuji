@@ -123,7 +123,6 @@ export function migrateToSessions(): void {
 function sessTranscript(arr: SavedLine[]): string { return arr.filter((l) => l.src || l.tgt).map((l) => `[${l.s != null ? fmtClock(l.s as number) : new Date(l.t as number).toTimeString().slice(0, 8)}] ${l.tgt}\n           ${l.src}`).join("\n"); }
 export function fileName(name: string | null | undefined): string { return (name || "subs").replace(/[\\/:*?"<>|\s]+/g, "_").slice(0, 60); }
 export function renderSessions(): void {
-  $("#noKey").hidden = cfg.hasKey;
   const list = $("#sessList");
   list.replaceChildren();
   if (!state.sessions.length) { list.append(el("div", { className: "emptyList", textContent: t("home.noSessions") })); return; }

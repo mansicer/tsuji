@@ -1,14 +1,14 @@
 import "./style.css";
-import { BUILTIN, SERVER_API, ASR_MODEL, MT_MODEL, CT_MODEL, VAD, BUILD } from "./config";
+import { BUILTIN, ASR_MODEL, MT_MODEL, CT_MODEL, VAD, BUILD } from "./config";
+import * as api from "./api";
 import { parseGlossary } from "./glossary";
 import { fmtClock, subtitleFile } from "./subtitle";
-import { estTokens, splitByTokens } from "./tokens";
 import { LineStore, mergeLegacy } from "./linestore";
 import { store, storageFailed, setStorageWarn, idb, lsKV } from "./storage";
 import { toBase64, CHUNK, Resampler, Agc, sigStep } from "./audio";
 import { getUiLang, setUiLang, t, LANGS, TARGETS, srcName, tgtName, CJK } from "./i18n";
 import { extractPcm, splitTimed, concatAudio } from "./media";
-import { asrPrompt, keywords, glossaryForLLM } from "./prompts";
+import { asrPrompt, keywords } from "./prompts";
 import { asrCost, mtCost } from "./cost";
 import { state, cfg, lines, type Line, type Session, type Template, type View } from "./state";
 import type { KV } from "./linestore";
@@ -16,7 +16,7 @@ import type { Usage } from "./cost";
 import type { ExtractCallbacks } from "./media";
 import { $, el, flash, flashBtn, download } from "./dom";
 import { initSessions, saveSessions, sget, sset, sessTemplate, newSession, useSession, refreshTemplate, migrateToSessions, fileName, renderSessions } from "./sessions";
-import { initTranslate, pumpTranslate, apiHeaders, loadMemo, setMemo } from "./translate";
+import { initTranslate, pumpTranslate, loadMemo, setMemo, tplText } from "./translate";
 import { creator, openCreator, renderCreator, initCreator } from "./creator";
 import { liveAudio, lineAudio, PAUSE } from "./live-audio";
 import { initRecord, recBegin, recEnd, recUi } from "./live-record";
@@ -29,7 +29,20 @@ import { initLiveSpk, liveSpk, liveSpkStart, liveSpkStop, liveSpkSession, liveSp
 // 存储写满 / 被禁用时的提示文案(节流在 storage.ts)
 setStorageWarn((kind) => flash(t(kind === "full" ? "flash.storage" : "flash.storageOff")));
 
-function showModelHints() { $("#asrModelHint").textContent = t("asrDesc." + $("#asrModel").value); $("#mtModelHint").textContent = t("mtDesc." + $("#mtModel").value); $("#ctModelHint").textContent = t("ctDesc." + $("#ctModel").value) + (getUiLang() === "zh" ? "" : " ") + t("set.ctModelHint"); }
+// 模型说明:服务器给的模型不在文案里时不显示说明
+function modelDesc(k: string): string { const s = t(k); return s === k ? "" : s; }
+function showModelHints() { $("#asrModelHint").textContent = modelDesc("asrDesc." + $("#asrModel").value); $("#mtModelHint").textContent = modelDesc("mtDesc." + $("#mtModel").value); $("#ctModelHint").textContent = [modelDesc("ctDesc." + $("#ctModel").value), t("set.ctModelHint")].filter(Boolean).join(getUiLang() === "zh" ? "" : " "); }
+// 默认模型:启动时换成服务器 /config 给的;取不到就用 config.ts 里的
+const DEF = { asr: ASR_MODEL, mt: MT_MODEL, ct: CT_MODEL, mtEffort: "medium" };
+function fillModels(c: api.ServerConfig): void {
+  for (const [sel, list] of [["#asrModel", c.models.asr], ["#mtModel", c.models.mt], ["#ctModel", c.models.ct]] as const) {
+    if (!list || !list.length) continue;
+    const s = $(sel), v = s.value;
+    s.replaceChildren(...list.map((m) => el("option", { value: m, textContent: m })));
+    s.value = v;
+  }
+  Object.assign(DEF, c.defaults || {});
+}
 
 // 滑动条刻度:每项列出带数字的主刻度,默认值高亮;点刻度直接跳到该值
 const TICKS: Record<string, number[]> = {
@@ -65,7 +78,7 @@ setUiLang(store.get("uiLang", /^zh/i.test(navigator.language || "") ? "zh" : "en
 function applyI18n() {
   document.documentElement.lang = getUiLang() === "zh" ? "zh-CN" : "en";
   document.title = t("app");
-  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((n) => (n.textContent = t(!SERVER_API && n.dataset.i18n === "set.keyHint" ? "set.keyHintByok" : n.dataset.i18n!)));
+  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((n) => (n.textContent = t(n.dataset.i18n!)));
   document.querySelectorAll<HTMLInputElement>("[data-i18n-ph]").forEach((n) => (n.placeholder = t(n.dataset.i18nPh!)));
   fillLangSelects();
   document.querySelectorAll<HTMLElement>("section.sess h3").forEach((h) => (h.dataset.chip = t("set.sessChip")));
@@ -82,22 +95,54 @@ function fillLangSelects() {
 // 内置模板随页面更新;改过的内置模板以同 id 存在本机,可恢复内置版本
 const GENERAL: Omit<Template, "name"> = { id: "general", source: "ja", target: "zh-Hans", description: "", style: "", asrPrompt: "", glossary: "" };
 function builtins(): Template[] { return [...(BUILTIN as Template[]), { ...GENERAL, name: t("tpl.blank") }]; }
+// 用户模板分两处:本机(localStorage templates,含改过的内置模板)和服务器(本机缓存在 srvTemplates,启动时刷新)
 function userTemplates(): Template[] { return store.json("templates", []); }
+function srvTemplates(): Template[] { return store.json("srvTemplates", []); }
+function setSrvTemplates(list: Template[]): void { store.set("srvTemplates", JSON.stringify(list)); }
+let srvGen = 0; // 本机改过服务器模板就加一:之前发出的列表请求结果作废,免得旧列表盖掉刚改的
 function allTemplates(): Template[] {
-  const user = userTemplates(), byId = new Map(user.map((x) => [x.id, x] as const));
-  const out: Template[] = builtins().map((b) => (byId.has(b.id) ? { ...b, ...byId.get(b.id), builtin: true, modified: true } : { ...b, builtin: true }));
-  return out.concat(user.filter((x) => !builtins().some((b) => b.id === x.id)));
+  const user = userTemplates(), byId = new Map(user.map((x) => [x.id, x] as const)), bs = builtins(), isB = (x: Template) => bs.some((b) => b.id === x.id);
+  const out: Template[] = bs.map((b) => (byId.has(b.id) ? { ...b, ...byId.get(b.id), builtin: true, modified: true, scope: "local" } : { ...b, builtin: true }));
+  const local = user.filter((x) => !isB(x)).map((x) => ({ ...x, scope: "local" as const }));
+  return out.concat(local, srvTemplates().filter((x) => !isB(x) && !local.some((l) => l.id === x.id)).map((x) => ({ ...x, scope: "server" as const })));
 }
 function getTemplate(id: string): Template | undefined { return allTemplates().find((x) => x.id === id); }
+/** 存模板:scope 没给就沿用原来的,新模板默认存本机;内置模板的修改只存本机。换了地方就从原处删掉 */
 function putTemplate(tp: Template): void {
   const prev = getTemplate(tp.id), voices = tp.voices !== undefined ? tp.voices : prev && prev.voices; // 编辑模板时草稿里没有声纹库,沿用原来的
-  const clean = { ...(voices && Object.keys(voices).length ? { voices } : {}), id: tp.id, name: tp.name, source: tp.source, target: tp.target, description: tp.description || "", style: tp.style || "", asrPrompt: tp.asrPrompt || "", spkNotes: tp.spkNotes || "", glossary: tp.glossary || "", updatedAt: Date.now() };
-  store.set("templates", JSON.stringify(userTemplates().filter((x) => x.id !== tp.id).concat(clean)));
+  const isB = builtins().some((b) => b.id === tp.id);
+  const scope = isB ? "local" : tp.scope || (prev && prev.scope) || "local";
+  const clean: Template = { ...(voices && Object.keys(voices).length ? { voices } : {}), id: tp.id, name: tp.name, source: tp.source, target: tp.target, description: tp.description || "", style: tp.style || "", asrPrompt: tp.asrPrompt || "", spkNotes: tp.spkNotes || "", glossary: tp.glossary || "", updatedAt: Date.now() };
+  if (scope === "server") {
+    srvGen++; setSrvTemplates(srvTemplates().filter((x) => x.id !== tp.id).concat({ ...clean, scope: "server" }));
+    if (userTemplates().some((x) => x.id === tp.id)) store.set("templates", JSON.stringify(userTemplates().filter((x) => x.id !== tp.id)));
+    api.putTemplate({ ...clean, scope: "server" }).catch((e) => { console.error(e); flash(t("flash.tplSave") + e.message); });
+  } else {
+    store.set("templates", JSON.stringify(userTemplates().filter((x) => x.id !== tp.id).concat(clean)));
+    if (srvTemplates().some((x) => x.id === tp.id)) dropServer(tp.id);
+  }
   if (cfg.tpl && cfg.tpl.id === tp.id) refreshTemplate();
 }
+function dropServer(id: string): void {
+  srvGen++; setSrvTemplates(srvTemplates().filter((x) => x.id !== id));
+  api.deleteTemplate(id).catch((e) => { console.error(e); flash(t("flash.tplDel") + e.message); });
+}
 function removeTemplate(id: string): void {
-  store.set("templates", JSON.stringify(userTemplates().filter((x) => x.id !== id)));
+  if (srvTemplates().some((x) => x.id === id)) dropServer(id);
+  else store.set("templates", JSON.stringify(userTemplates().filter((x) => x.id !== id)));
   if (cfg.tpl && cfg.tpl.id === id) refreshTemplate();
+}
+/** 启动时从服务器取模板列表;失败就继续用缓存 */
+async function syncTemplates(): Promise<void> {
+  const g = srvGen;
+  try {
+    const list = await api.listTemplates();
+    if (g !== srvGen) return;
+    setSrvTemplates(list.map((x) => ({ ...x, scope: "server" })));
+  } catch (e) { console.warn("server templates unavailable", e); return; }
+  refreshTemplate();
+  if (state.view === "tpl") renderHome();
+  if (state.view === "home") renderSessions();
 }
 function newId() { return "t" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
 // 收音参数默认值(和设置面板的控件 id 一一对应);和默认值相同就不落盘,以后改默认值设备会跟着变
@@ -113,24 +158,21 @@ function loadSettings() {
   $("#spkOn").checked = spkOn(); spkBtnUi();
   document.body.classList.toggle("nospk", !spkOn());
   $("#uiLang").value = getUiLang();
-  $("#apiKey").value = store.get("apiKey", "");
-  $("#asrModel").value = sget("asrModel", ASR_MODEL);
-  $("#mtModel").value = sget("mtModel", MT_MODEL);
-  $("#ctModel").value = store.get("ctModel", CT_MODEL);
-  $("#mtEffort").value = sget("mtEffort", "medium");
+  $("#asrModel").value = sget("asrModel", DEF.asr);
+  $("#mtModel").value = sget("mtModel", DEF.mt);
+  $("#ctModel").value = store.get("ctModel", DEF.ct);
+  $("#mtEffort").value = sget("mtEffort", DEF.mtEffort);
   for (const [id, d] of Object.entries(AUDIO_DEFAULTS)) { const e = $("#" + id), v = sget(id, String(d)); if (e.type === "checkbox") e.checked = v === "true"; else e.value = v; }
-  $("#apiBase").value = store.get("apiBase", "https://api.openai.com/v1");
   $("#showSrc").checked = sget("showSrc", "1") === "1";
   $("#tgtSize").value = sget("tgtSize", "24");
   applySettings();
 }
 function applySettings() {
-  cfg.apiKey = $("#apiKey").value.trim();
-  if (!$("#asrModel").value) $("#asrModel").value = ASR_MODEL;
+  if (!$("#asrModel").value) $("#asrModel").value = DEF.asr;
   cfg.asrModel = $("#asrModel").value;
-  if (!$("#mtModel").value) $("#mtModel").value = MT_MODEL; // 以前存过不在列表里的模型名
+  if (!$("#mtModel").value) $("#mtModel").value = DEF.mt; // 以前存过不在列表里的模型名
   cfg.mtModel = $("#mtModel").value;
-  if (!$("#ctModel").value) $("#ctModel").value = CT_MODEL;
+  if (!$("#ctModel").value) $("#ctModel").value = DEF.ct;
   cfg.ctModel = $("#ctModel").value;
   cfg.mtEffort = $("#mtEffort").value;
   cfg.gain = $("#gain").value; cfg.maxGain = Number($("#maxGain").value) || 20; cfg.agcTarget = (Number($("#agcTarget").value) || 8) / 100;
@@ -146,16 +188,12 @@ function applySettings() {
   $("#maxTurnV").textContent = t("v.maxTurn", { v: cfg.maxTurn });
   $("#prefixV").textContent = t("v.prefix", { v: cfg.prefix });
   $("#silenceV").textContent = t("v.silence", { v: cfg.silence });
-  cfg.useServer = !cfg.apiKey && !!SERVER_API && location.protocol === "https:";
-  cfg.hasKey = !!cfg.apiKey || cfg.useServer;
-  cfg.apiBase = cfg.useServer ? location.origin + SERVER_API : ($("#apiBase").value.trim() || "https://api.openai.com/v1").replace(/\/+$/, "");
   document.body.classList.toggle("hidesrc", !$("#showSrc").checked);
   document.documentElement.style.setProperty("--tgt", $("#tgtSize").value + "px");
   updateRangeFill();
-  for (const id of ["apiKey", "apiBase"]) store.set(id, $("#" + id).value);
   // 和默认值相同就不落盘,之后更新页面默认值时会跟着换;会话级的项存进当前会话
-  store.set("ctModel", $("#ctModel").value === CT_MODEL ? null : $("#ctModel").value);
-  for (const [id, d] of [["asrModel", ASR_MODEL], ["mtModel", MT_MODEL], ["mtEffort", "medium"], ["tgtSize", "24"]]) sset(id, $("#" + id).value === d ? null : $("#" + id).value);
+  store.set("ctModel", $("#ctModel").value === DEF.ct ? null : $("#ctModel").value);
+  for (const [id, d] of [["asrModel", DEF.asr], ["mtModel", DEF.mt], ["mtEffort", DEF.mtEffort], ["tgtSize", "24"]]) sset(id, $("#" + id).value === d ? null : $("#" + id).value);
   saveAudioSettings();
   sset("showSrc", $("#showSrc").checked ? null : "0");
 }
@@ -171,7 +209,7 @@ function bumpGen(key: string): void { linesGen.set(key, curGen(key) + 1); }
 function showEmptyHint() {
   if (isFileSess()) return;
   if (lines.length || $("#log").children.length) return;
-  $("#log").append(el("div", { className: "empty", id: "emptyHint", textContent: t(cfg.hasKey ? "live.empty" : "live.emptyKey") }));
+  $("#log").append(el("div", { className: "empty", id: "emptyHint", textContent: t("live.empty") }));
 }
 function addLine(id: number, raw: string): Line {
   const h = $("#emptyHint"); if (h) h.remove();
@@ -399,9 +437,8 @@ setInterval(() => {
   }
 }, 100);
 function connect() {
-  const url = cfg.apiBase.replace(/^http/, "ws") + "/realtime?intent=transcription";
   setStatus("status.connecting", "warn");
-  state.ws = cfg.useServer ? new WebSocket(url) : new WebSocket(url, ["realtime", "openai-insecure-api-key." + cfg.apiKey]);
+  state.ws = new WebSocket(api.asrUrl(cfg.asrModel)); // 服务器转发到 Realtime,密钥在服务器上
   liveUncommitted = false; wsSending = false;
   state.ws.onopen = () => { state.ws!.send(JSON.stringify({ type: "session.update", session: sessionConfig() })); setStatus("status.listening", "on"); showLat(); };
   state.ws.onmessage = (ev) => {
@@ -430,7 +467,7 @@ function connect() {
       const msg = (m.error && (m.error.message || m.error.code)) || "?";
       console.error(m);
       flash(t("flash.asr") + msg); diag.err++; showLat();
-      if (/api key|auth|unauthorized|invalid_api_key/i.test(msg)) { stop(); setStatus("status.keyBad", "err"); }
+      if (/api key|auth|unauthorized|invalid_api_key/i.test(msg)) { stop(); setStatus("status.authBad", "err"); }
     }
   };
   speechSince = 0;
@@ -506,7 +543,6 @@ document.addEventListener("visibilitychange", () => { if (state.running && docum
 
 async function start() {
   applySettings();
-  if (!cfg.hasKey) { openSettings(); $("#apiKey").focus(); return; }
   if (!window.isSecureContext || !navigator.mediaDevices) { setStatus("status.https", "err"); flash(t("flash.https")); return; }
   try { await startMic(); } catch (e) { setStatus("status.noMic", "err"); flash(t("flash.mic") + (e as Error).message); return; }
   state.running = true; micBroken = false; lastSampleAt = performance.now();
@@ -515,7 +551,7 @@ async function start() {
   connect();
   recBegin(stream); recUi();
   liveSpkStart(); // 说话人识别:模型在后台加载,字幕不等它
-  startLiveJudge({ api: liveSpk, cfg: () => cfg, apiHeaders, addMtCost }); // 说话人识别关着时 liveSpk() 为 null,循环空转
+  startLiveJudge({ api: liveSpk, cfg: () => cfg, addMtCost }); // 说话人识别关着时 liveSpk() 为 null,循环空转
 }
 function stop() {
   state.running = false;
@@ -719,7 +755,6 @@ function fileConfig() {
 async function fileStart() {
   const ss = state.curSess!;
   applySettings();
-  if (!cfg.hasKey) { openSettings(); $("#apiKey").focus(); return; }
   if (!state.mediaBlob) { $("#reattach").click(); return; }
   if (ss.done && !$("#go").dataset.armed) { // 重新处理会清空字幕:先确认
     $("#go").dataset.armed = "1"; $("#go").textContent = t("file.redoSure");
@@ -740,8 +775,7 @@ async function fileStart() {
   fileConnect(ss);
 }
 function fileConnect(ss: Session): void {
-  const url = cfg.apiBase.replace(/^http/, "ws") + "/realtime?intent=transcription";
-  const ws2 = (fileJob.ws = cfg.useServer ? new WebSocket(url) : new WebSocket(url, ["realtime", "openai-insecure-api-key." + cfg.apiKey]));
+  const ws2 = (fileJob.ws = new WebSocket(api.asrUrl("gpt-transcribe"))); // 文件固定用 gpt-transcribe(见 fileConfig)
   const J = fileJob, off = J.from; // 转写会话里的 audio_*_ms 从本次连接开始送的第一帧算起
   ws2.onopen = () => { ws2.send(JSON.stringify({ type: "session.update", session: fileConfig() })); J.t0 = performance.now(); J.lastEvt = performance.now(); filePump(ws2, ss); };
   ws2.onmessage = (ev) => {
@@ -855,18 +889,18 @@ $("#expVtt").onclick = () => download(fileName(state.curSess!.name) + ".vtt", ma
 
 
 // ---------- 说话人识别(在 speaker-ui.ts) ----------
-initSpeaker({ sget, sset, fileJob, pcmCb, fileProgress, isFileSess, seekTo, saveLines, getTemplate, putTemplate, applySettings, apiHeaders, addMtCost, openSettings, onToggle: liveSpkToggle });
+initSpeaker({ sget, sset, fileJob, pcmCb, fileProgress, isFileSess, seekTo, saveLines, getTemplate, putTemplate, applySettings, addMtCost, openSettings, onToggle: liveSpkToggle });
 initLiveSpk({ saveLines, getTemplate, putTemplate, isFileSess, onStats: showLat });
 
 // ---------- 模板列表 ----------
 function renderHome() {
-  $("#noKey").hidden = cfg.hasKey;
   const list = $("#tplList");
   list.replaceChildren();
   for (const tp of allTemplates()) {
     const g = parseGlossary(tp.glossary);
     const h = el("h3", { textContent: tp.name });
     if (tp.builtin) h.append(el("span", { className: "tag", textContent: t(tp.modified ? "card.modified" : "card.builtin") }));
+    else h.append(el("span", { className: "tag scope", textContent: t(tp.scope === "server" ? "card.server" : "card.local") }));
     if (state.curSess && state.curSess.tplId === tp.id) h.append(el("span", { className: "tag", textContent: t("card.current") }));
     const btn = (key: string, fn: () => void, primary: boolean, icon: string) => el("button", { className: "btn" + (primary ? " primary" : "") + " i-" + icon, textContent: t(key), onclick: fn });
     const btns = el("div", { className: "btns" },
@@ -899,14 +933,14 @@ $("#importFile").onchange = async (e: Event) => {
   try {
     const d = JSON.parse(await f.text()), tp = d.template || d;
     if (!tp.name || typeof tp.glossary !== "string") throw new Error();
-    putTemplate({ ...tp, id: getTemplate(tp.id) ? newId() : tp.id || newId(), source: LANGS[tp.source] ? tp.source : "auto", target: TARGETS[tp.target] ? tp.target : "zh-Hans" });
+    putTemplate({ ...tp, scope: tp.scope === "server" || d.scope === "server" ? "server" : "local", id: getTemplate(tp.id) ? newId() : tp.id || newId(), source: LANGS[tp.source] ? tp.source : "auto", target: TARGETS[tp.target] ? tp.target : "zh-Hans" });
     renderHome();
   } catch { alert(t("home.importFail")); }
 };
 $("#newTpl").onclick = () => openCreator(null);
 
 // ---------- 创建 / 编辑模板(和 GPT 对话) ----------
-initCreator({ show, newSession, putTemplate, newId, applySettings, apiHeaders, addMtCost });
+initCreator({ show, newSession, putTemplate, newId, applySettings, addMtCost });
 
 // ---------- 设置面板 ----------
 function openSettings() { showCost(); listMics(); $("#settings").hidden = false; }
@@ -965,39 +999,14 @@ $("#clearAll").onclick = (e: MouseEvent) => {
   cancelSave(); bumpGen(sessKey()); state.lineStore.set(sessKey(), null); if (state.curSess) { state.curSess.count = 0; saveSessions(); } showEmptyHint();
   liveSpkClear();
 };
-// 摘要:整段记录一次发给模型;估算超过模型上下文的 40% 就按行切成几段,每段先写详细笔记,最后合并成摘要。
-// 估算偏保守,接口仍报上下文超长时把每段减半重来
-const CONTEXT: Record<string, number> = { "gpt-6.1-sol": 500000, "gpt-6-luna": 272000 };
-async function recapCall(prompt: string): Promise<string> {
-  const res = await fetch(cfg.apiBase + "/chat/completions", {
-    method: "POST", headers: apiHeaders(),
-    body: JSON.stringify({ model: cfg.ctModel, reasoning_effort: "medium", messages: [{ role: "user", content: prompt }] }),
-  });
-  if (!res.ok) { const txt = await res.text(), err: Error & { tooLong?: boolean } = new Error(res.status + " " + txt.slice(0, 200)); err.tooLong = res.status === 400 && /context|too long|maximum/i.test(txt); throw err; }
-  const rd = await res.json(); addMtCost(cfg.ctModel, rd.usage);
-  return rd.choices[0].message.content;
-}
-async function makeRecap(rows: string[], onStep: (msg: string) => void, budgetOverride = 0): Promise<string> {
-  const tgt = tgtName(cfg.tpl.target, "en"), ctx = glossaryForLLM(cfg);
-  const intro = `a live subtitle log of "${cfg.tpl.name}" (ASR + live correction; may still contain recognition errors)`;
-  const final = `Write in ${tgt}, plain text:\n1. Summary (about 300 words or 300 characters): what happened, segments, highlights and important announcements (events, merchandise, release dates — list dates exactly).\n2. Section by section: split by segment/topic, give each a short heading, and rewrite the content as clear, complete prose.\n3. Uncertain points: places where the ASR may have misheard or that cannot be determined.`;
-  let budget = budgetOverride || Math.floor((CONTEXT[cfg.ctModel] || 128000) * 0.4) - estTokens(ctx) - 2000;
-  for (let attempt = 0; ; attempt++) {
-    const parts = splitByTokens(rows, budgetOverride ? budget : Math.max(budget, 4000));
-    try {
-      if (parts.length === 1) return await recapCall(`Below is ${intro}. ${final}\n\nTemplate context:\n${ctx}\n\nLog (time | original | live translation):\n${rows.join("\n")}`);
-      const notes: string[] = [];
-      for (let i = 0; i < parts.length; i++) {
-        onStep(t("rec.recapPart", { i: i + 1, n: parts.length }));
-        notes.push(await recapCall(`Below is part ${i + 1} of ${parts.length} of ${intro}. Write detailed notes in ${tgt}, plain text, for a later merge into one summary: go through this part in order, split by segment/topic with the time range and a short heading, and rewrite what was said as clear prose. Keep every announcement, name, number and date exactly. End with a list of places where the ASR may have misheard.\n\nTemplate context:\n${ctx}\n\nLog (time | original | live translation):\n${parts[i].join("\n")}`));
-      }
-      onStep(t("rec.recapMerge", { n: parts.length }));
-      return await recapCall(`Below are notes on ${parts.length} consecutive parts of ${intro}, written part by part. Merge them into one result. ${final}\n\nTemplate context:\n${ctx}\n\n` + notes.map((x, i) => `=== Part ${i + 1} of ${parts.length} ===\n${x}`).join("\n\n"));
-    } catch (e) {
-      if (!(e as { tooLong?: boolean }).tooLong || attempt >= 3) throw e;
-      budget = Math.floor(budget / 2);
-    }
+// 摘要:服务器分段、合并(超长时按行切成几段先写笔记),进度经 SSE 推回来
+async function makeRecap(rows: string[], onStep: (msg: string) => void): Promise<string> {
+  for await (const ev of api.recap({ model: cfg.ctModel, tpl: tplText(), rows })) {
+    if (ev.type === "step") onStep(ev.kind === "part" ? t("rec.recapPart", { i: ev.i, n: ev.n }) : t("rec.recapMerge", { n: ev.n }));
+    else if (ev.type === "error") throw new Error(ev.error);
+    else if (ev.type === "done") { for (const u of ev.usage || []) addMtCost(u.model || cfg.ctModel, u.usage); return ev.text; }
   }
+  throw new Error("stream ended early");
 }
 $("#recap").onclick = async (e: MouseEvent) => {
   const b = e.target as HTMLButtonElement;
@@ -1020,6 +1029,9 @@ initTranslate({ queue, history, sessKey, curGen, renderLine, addMtCost, lat, mtH
 if (store.get("lines", null) && !store.get("lines.hoooope-2026", null)) store.set("lines.hoooope-2026", store.get("lines", null));
 buildTicks();
 applyI18n();
+// 服务器的模型列表和模板:不等,到了再刷新;取不到就用页面里的默认选项和本机缓存
+api.getConfig().then((c) => { fillModels(c); if (!state.running && !fileJob.active) loadSettings(); else showModelHints(); }).catch((e) => console.warn("server config unavailable", e));
+void syncTemplates();
 await loadLineStore();
 migrateToSessions();
 useSession(store.get("curSession", null));
@@ -1033,4 +1045,4 @@ window.addEventListener("beforeunload", (e) => { if (state.running) { e.preventD
 window.addEventListener("pagehide", flushLines);
 document.addEventListener("visibilitychange", () => { if (document.hidden) flushLines(); });
 // 给端到端测试用的观察口(模块作用域里的状态外面看不到)
-Object.assign(window, { __t: { get lines() { return lines; }, get spk() { return state.spk; }, liveAudio, concatAudio, spkEngine, lspk: liveSpkDebug, liveSpk, transcriptText, setPickFor: (v: typeof pickFor) => (pickFor = v), subtitleFile, fileConfig, sessionConfig, makeRecap, splitByTokens, estTokens } });
+Object.assign(window, { __t: { get lines() { return lines; }, get spk() { return state.spk; }, liveAudio, concatAudio, spkEngine, lspk: liveSpkDebug, liveSpk, transcriptText, setPickFor: (v: typeof pickFor) => (pickFor = v), subtitleFile, fileConfig, sessionConfig, makeRecap } });

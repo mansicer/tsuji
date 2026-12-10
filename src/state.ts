@@ -12,12 +12,13 @@ import { noKV, storageFailed } from "./storage";
 export interface Voice { v: string; d: number; alts?: VoiceAlt[] }
 export interface VoiceAlt { v: string; d: number; src: "file" | "live" }
 
-/** 模板(内置模板带 builtin / modified 标记) */
+/** 模板(内置模板带 builtin / modified 标记);scope = 存在服务器上还是只存本机(没有 = 本机) */
 export interface Template {
   id: string; name: string; source: string; target: string;
   description: string; style: string; asrPrompt: string; spkNotes?: string; glossary: string;
   voices?: Record<string, Voice>;
   builtin?: boolean; modified?: boolean; updatedAt?: number;
+  scope?: "server" | "local";
 }
 
 /** 文件会话的原文件信息 */
@@ -61,7 +62,6 @@ export interface LiveLabel { g: number | null; name: string | null; src: NameSrc
 /** 当前生效的设置(applySettings / refreshTemplate 填充;启动时先填好再用) */
 export interface Cfg {
   tpl: Template; glossary: Glossary;
-  apiKey: string; apiBase: string; useServer: boolean; hasKey: boolean;
   asrModel: string; mtModel: string; ctModel: string; mtEffort: string;
   gain: string; maxGain: number; agcTarget: number; vad: number; prefix: number; nr: string;
   micId: string; mic: { autoGainControl: boolean; noiseSuppression: boolean; echoCancellation: boolean };

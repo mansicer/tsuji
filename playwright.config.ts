@@ -3,7 +3,7 @@ import { defineConfig } from "@playwright/test";
 // 同时跑几份(例如多个工作区)时用 E2E_PORT 错开端口
 const port = Number(process.env.E2E_PORT) || 4173;
 
-// 端到端测试:对构建好的 dist/ 跑(先 npm run build)。OpenAI 的 WebSocket 和翻译接口都在页面里换成假的,不花钱
+// 端到端测试:对构建好的 dist/ 跑(先 npm run build)。识别 WebSocket 和 Tsuji 服务器接口(/api/*)都在页面里换成假的,不花钱
 export default defineConfig({
   testDir: "e2e",
   testMatch: "*.e2e.ts",

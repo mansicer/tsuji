@@ -1,11 +1,11 @@
-// 模板创建页:草稿编辑、和 GPT 对话(假的 Responses 流)、附件、刷新恢复、保存 / 保存并开始 / 从设置编辑 / 放弃
-import { test, expect, openApp, reload } from "./fixtures";
+// 模板创建页:草稿编辑、和 GPT 对话(假的服务器 /creator,转回 Responses 流)、附件、刷新恢复、保存 / 保存并开始 / 从设置编辑 / 放弃
+import { test, expect, openApp, reload, srvTemplates } from "./fixtures";
 
 function fakeResponses() {
   const real = window.fetch;
   (window as any).__resp = [];
   window.fetch = async (url: any, opt: any) => {
-    if (!String(url).includes("/responses")) return real(url, opt);
+    if (!String(url).includes("/api/creator")) return real(url, opt);
     (window as any).__resp.push(JSON.parse(String(opt.body)));
     const out = { reply: "Found it https://example.com/x", template: { name: "GPT名", source: "ja", target: "zh-Hans", description: "D", style: "S", asrPrompt: "A", spkNotes: "N",
       speakers: [{ text: "山田", reading: "やまだ", translation: "山田", notes: "host" }], terms: [{ text: "語", reading: "ご", translation: "词", notes: "" }, { text: "語2", reading: "", translation: "词2", notes: "" }] } };
@@ -51,15 +51,18 @@ test("building a template by chat, then saving, editing and discarding it", asyn
   await expect(page.locator("#chatSend")).toBeEnabled();
   await expect(page.locator("#attachList .fileChip")).toHaveCount(0);
   const req = await page.evaluate(() => (window as any).__resp[0]);
-  expect(req.stream).toBe(true);
-  expect(req.input.at(-1).content[1].text).toContain("hello");
-  expect(req.input.at(-1).content[0].text).toContain("手写");
+  expect(req.text).toBe("做一个模板");
+  expect(req.files).toEqual(["notes.txt"]);
+  expect(req.parts[0].text).toContain("hello");
+  expect(req.draft.name).toBe("手写");
   await expect(page.locator("#dName")).toHaveValue("GPT名");
   await expect(page.locator("#tabDraft")).toContainText("3");
   await reload(page);
   await expect(page.locator("#viewCreate")).toBeVisible();
   await expect(page.locator("#chatLog .msg.ai")).toHaveCount(1);
   await page.click("#tabDraft");
+  await expect(page.locator("#dServer")).toBeChecked(); // 新模板默认存服务器
+  await page.uncheck("#dServer");
   await page.click("#dSave");
   await expect(page.locator("#viewTpl")).toBeVisible();
   const card = page.locator(".card", { hasText: "GPT名" });
@@ -81,5 +84,40 @@ test("building a template by chat, then saving, editing and discarding it", asyn
   await page.click("#dDiscard"); await page.click("#dDiscard");
   await expect(page.locator("#viewTpl")).toBeVisible();
   expect(await page.evaluate(() => localStorage.getItem("jls.creator"))).toBeNull();
+  expect(errors).toEqual([]);
+});
+
+test("a new template is saved on the server or only on this device, and can be moved", async ({ page }) => {
+  const errors = await openApp(page);
+  const local = () => page.evaluate(() => JSON.parse(localStorage.getItem("jls.templates") || "[]").map((x: any) => x.name));
+  const make = async (name: string, server: boolean) => {
+    if (await page.locator("#toTpl").isVisible()) await page.click("#toTpl");
+    await page.click("#newTpl"); await page.click("#tabDraft");
+    await page.fill("#dName", name);
+    if (!server) await page.uncheck("#dServer");
+    await page.click("#dSave");
+    await expect(page.locator("#viewTpl")).toBeVisible();
+  };
+  await make("云端", true);
+  await make("本机", false);
+  await expect.poll(async () => (await srvTemplates(page)).map((x) => x.name)).toEqual(["云端"]);
+  expect((await srvTemplates(page))[0].scope).toBe("server");
+  expect(await local()).toEqual(["本机"]);
+  await expect(page.locator(".card", { hasText: "云端" }).locator(".tag.scope")).toHaveText("Server");
+  await expect(page.locator(".card", { hasText: "本机" }).locator(".tag.scope")).toHaveText("This device");
+  // 刷新后服务器上的模板从接口取回;复制沿用原来的位置
+  await page.evaluate(() => localStorage.removeItem("jls.srvTemplates"));
+  await reload(page);
+  await expect(page.locator(".card", { hasText: "云端" })).toHaveCount(1);
+  await page.locator(".card", { hasText: "云端" }).locator("button.i-copy").click();
+  await expect.poll(async () => (await srvTemplates(page)).length).toBe(2);
+  // 编辑时改位置:从服务器搬到本机
+  await page.locator(".card", { hasText: "云端" }).first().locator("button.i-edit").click();
+  await page.click("#tabDraft");
+  await expect(page.locator("#dServer")).toBeChecked();
+  await page.uncheck("#dServer");
+  await page.click("#dSave");
+  await expect.poll(async () => (await srvTemplates(page)).map((x) => x.name)).not.toContain("云端");
+  expect(await local()).toEqual(["本机", "云端"]);
   expect(errors).toEqual([]);
 });

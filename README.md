@@ -3,10 +3,6 @@
 <p align="center"><b>Live bilingual subtitles in your browser</b></p>
 
 <p align="center">
-  <a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fmansicer%2Ftsuji&project-name=tsuji&repository-name=tsuji"><img src="https://vercel.com/button" alt="Deploy with Vercel"></a>
-</p>
-
-<p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/mansicer/tsuji?color=blue" alt="License"></a>
   <a href="https://github.com/mansicer/tsuji/commits/main"><img src="https://img.shields.io/github/last-commit/mansicer/tsuji" alt="Last commit"></a>
   <a href="https://github.com/mansicer/tsuji/stargazers"><img src="https://img.shields.io/github/stars/mansicer/tsuji?style=flat" alt="Stars"></a>
@@ -22,13 +18,13 @@
 
 **Live bilingual subtitles in your browser.** Open the page on your phone or laptop, start the microphone, and Tsuji turns continuous speech into line-by-line bilingual subtitles: OpenAI Realtime transcribes, then GPT corrects the transcript against your glossary and translates it.
 
-No app to install. Every request goes straight from the browser to OpenAI, and your API key stays in your browser's local storage.
+No app to install: the page runs in the browser and talks to a small Tsuji server you host. The server holds the OpenAI keys, the model list and the prompts, and relays every model request (speech recognition, translation, summaries, speaker naming, template creation). Microphone capture, subtitles, sessions, file decoding and voice grouping stay in the browser.
 
 *Tsuji (通事) were the official interpreters of Edo-period Japan.*
 
 ## Features
 
-- **Templates**: background notes, people and terminology glossary, and translation style for a show or event. The same glossary feeds both recognition (prompt / keywords) and translation (fixing misheard names by their reading, keeping translations consistent). Create one by chatting with GPT and uploading material such as slides, or import / export them as JSON.
+- **Templates**: background notes, people and terminology glossary, and translation style for a show or event. The same glossary feeds both recognition (prompt / keywords) and translation (fixing misheard names by their reading, keeping translations consistent). Create one by chatting with GPT and uploading material such as slides, or import / export them as JSON. Each template is saved either on the server (per signed-in user, available on all your devices) or only on this device.
 - **Translation memory**: while translating, the model may keep short notes useful for later lines (who is present, the current topic, nicknames, what an ambiguous term refers to) and uses them for every following batch. Notes are saved per session and shown under Records.
 - **Summaries**: generate a summary of a session's subtitles; long logs are split into parts that fit the model's context and merged.
 - **Sessions**: each translation is a session with its own languages, models, audio and display settings, and subtitle history. Sessions survive page reloads and discarded tabs.
@@ -39,7 +35,7 @@ No app to install. Every request goes straight from the browser to OpenAI, and y
 
 ## Usage
 
-Open the deployed page → enter your OpenAI API key in **Settings** → create a session → **Start**. Mobile browsers only grant microphone access over HTTPS.
+Open the deployed page (sign in if your server asks) → create a session → **Start**. Mobile browsers only grant microphone access over HTTPS.
 
 At live events: keep the screen on, don't switch to another app (iOS stops the microphone in the background), and point the phone toward the speakers. Check the venue rules first, since many events prohibit recording.
 
@@ -48,53 +44,53 @@ At live events: keep the screen on, don't switch to another app (iOS stops the m
 - **MyGO!!!!!の迷子集会**: BanG Dream! MyGO!!!!! radio show (characters, voice actors, songs, speaker cues)
 - **EXTEND STEP HOOOOPE! 番組イベント2026**: live event of a rookie voice-actor radio show by Bunka Hoso Extend
 
+## Architecture
+
+```
+browser (static page)  ──/api/*──▶  Tsuji server (Node)  ──▶  OpenAI (or an OpenAI-compatible relay)
+mic, UI, sessions,                   keys, model list,         Realtime transcription,
+subtitles, ffmpeg.wasm,              prompts, server-side      Chat Completions, Responses
+CAM++ voice grouping                 templates per user
+```
+
+The page calls the server under `VITE_API` (default `/api`); the server's routes have no prefix, so the reverse proxy strips it. The full API and the server's environment variables are in [docs/server-api.md](docs/server-api.md).
+
 ## Development
 
 ```bash
 npm install
-npm run dev        # dev server (the first run downloads the 28 MB speaker model to public/models/)
-npm test           # unit tests
-npm run build      # output in dist/
-npm run e2e        # end-to-end tests in Chromium against dist/ (fake OpenAI, no API cost)
+npm run dev            # page dev server; /api/* is proxied to the Tsuji server on 127.0.0.1:8787
+npm run start:server   # Tsuji server (set TEXT_API_KEY_FILE / REALTIME_API_KEY_FILE, and DEFAULT_USER for local use)
+npm test               # unit tests
+npm run build          # page, output in dist/
+npm run build:server   # server, one file: dist-server/tsuji-server.mjs (Node 22+)
+npm run e2e            # end-to-end tests in Chromium against dist/ (fake server and recognizer, no API cost)
 ```
 
-All large assets are served from the same origin with no external CDN: ffmpeg.wasm (32 MB) and the onnxruntime-web wasm (14 MB) come from npm dependencies, and the CAM++ model is downloaded and sha256-verified by `scripts/fetch-model.mjs` before the build. Each is loaded only when needed.
+The first `npm run dev` / `build` downloads the 28 MB speaker model to `public/models/`. All large assets are served from the same origin with no external CDN: ffmpeg.wasm (32 MB) and the onnxruntime-web wasm (14 MB) come from npm dependencies, and the CAM++ model is downloaded and sha256-verified by `scripts/fetch-model.mjs` before the build. Each is loaded only when needed.
 
-## Deployment
-
-### Vercel (or any static host)
-
-Tsuji is a static site: build command `npm run build`, output directory `dist`. The included `vercel.json` is ready to use: click **Deploy with Vercel** above, or import the repository on Vercel. No environment variables are needed.
-
-### Self-hosted with a server-side key (optional)
-
-To let users skip entering a key, reverse-proxy a same-site path (for example `/openai/v1`) to `api.openai.com` on your own server, add the `Authorization` header there, and put a login in front of it. Then:
+## Deployment (self-hosted)
 
 ```bash
-cp .env.selfhost.example .env.selfhost   # fill in VITE_SERVER_API, VITE_BASE, DEPLOY_HOST, DEPLOY_DIR
-npm run deploy:selfhost                  # deploys committed code only; pre-compresses large files and swaps the whole directory
+cp .env.selfhost.example .env.selfhost   # fill in the deploy target and paths
+npm run deploy:selfhost                  # deploys committed code only: the page and the server
 ```
 
-Endpoints the proxy must allow: `/realtime` (WebSocket), `/chat/completions` and `/responses`. Users who enter their own key in Settings still connect to OpenAI directly.
+What your server needs:
+- Run `dist-server/tsuji-server.mjs` with Node 22+ as a service, with the environment variables from [docs/server-api.md](docs/server-api.md) (upstream URLs, key files, `DATA_DIR` for server-side templates).
+- A reverse proxy that serves the page, puts a login in front of it, and routes `<base>/api/*` to the server **with the prefix stripped** (for example `/translate/api/config` → `/config`), including WebSocket upgrades for `/asr`. It must pass the logged-in user in the header named by `USER_HEADER` (default `Remote-User`); requests without it get 401.
 
-### Self-hosted with a ChatGPT (Codex) subscription (optional)
+### Using a ChatGPT (Codex) subscription (optional)
 
-Tools such as OpenClaw, pi and Hermes Agent can sign in with a ChatGPT account and send LLM requests through the Codex subscription instead of a paid API key. Tsuji can do the same when self-hosted. The browser page cannot sign in to ChatGPT itself, so the sign-in lives on your server:
+Tools such as OpenClaw, pi and Hermes Agent can sign in with a ChatGPT account and send LLM requests through the Codex subscription instead of a paid API key. Tsuji can do the same, since all text requests already go through your server:
 
 1. On the server, run a bridge that signs in with your ChatGPT account and exposes an OpenAI-compatible API, for example [GPTMock](https://github.com/rapidrabbit76/GPTMock) (a fork of [ChatMock](https://github.com/RayBytes/ChatMock)): `uvx gptmock login`, then `uvx gptmock serve`, which listens on `http://127.0.0.1:8000/v1`. Keep it bound to localhost.
-2. In the reverse proxy behind `VITE_SERVER_API` (the same login-protected path as above), route by endpoint:
-
-   | Path under `VITE_SERVER_API` | Send to |
-   |---|---|
-   | `/chat/completions` (translation, summaries, speaker judgment) | the bridge |
-   | `/responses` (template creator) | the bridge |
-   | `/realtime` (speech recognition, WebSocket) | `api.openai.com` with your API key, as before |
-
-   Speech recognition uses the Realtime transcription API, which a ChatGPT subscription does not cover, so an API key is still needed for it.
-3. Settings offers `gpt-6.1-sol` and `gpt-6-luna` for translation and templates. Check with the bridge's `/v1/models` that the ones you choose are available on your plan; if a name differs, rewrite the `model` field in your proxy.
+2. Point the Tsuji server's `TEXT_API` at the bridge (for example `TEXT_API=http://127.0.0.1:8000/v1`). Translation, summaries, speaker naming and the template creator then use the subscription.
+3. Keep `REALTIME_API` on `api.openai.com` with an API key: speech recognition uses the Realtime transcription API, which a ChatGPT subscription does not cover.
+4. Check with the bridge's `/v1/models` that the models offered in Settings are available on your plan; override the lists with `MODELS_FILE` if needed.
 
 Notes:
-- The spend estimate in Records skips requests whose `usage` contains `"billed_to": "chatgpt_subscription"`. If your bridge doesn't add this field, add it in your proxy to leave those requests out; otherwise they are counted at API list prices.
+- The spend estimate in Records skips requests whose `usage` contains `"billed_to": "chatgpt_subscription"`. If your bridge doesn't add this field, those requests are counted at API list prices.
 - Bridges mimic the Codex client and may not support every request option. Web search and file attachments in the template creator are the most likely to fail.
 - Signing in with a subscription outside OpenAI's own apps is not an official API. It uses your plan's Codex limits, can stop working without notice, and you are responsible for checking it against OpenAI's terms.
 
