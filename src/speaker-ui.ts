@@ -2,7 +2,8 @@
 // 能量检测在 0.25 秒的停顿处细切 → 每段算 CAM++ 声纹(onnxruntime-web)→ 1.5 秒以上的片段做层次聚类分组 → 每段归到最近的组
 // → 每句字幕按重叠时长投票,最多的一组占比达到阈值才标名字。实测(3 人快速接话的电台节目):片段 93%,按句约 75%,约一半的句子有标签
 // 声纹存在 IndexedDB「spk:<会话 id>」,改阈值、改名字只重新分组/投票,不用重算
-import { judgeSpeakers, reconcileGroupNames } from "./spk/judge";
+import { reconcileGroupNames } from "./spk/judge";
+import { judgeSpeakers } from "./api";
 import type { Basis, JudgeLine } from "./spk/judge";
 import { SPK_DIM, spkResample, spkSegments, spkCluster, spkNorm, spkDot, spkSmooth } from "./spk/core";
 import { loadModel, embed, matchAll, f32b64, b64f32 } from "./spk/engine";
@@ -31,7 +32,6 @@ export interface SpeakerDeps {
   getTemplate(id: string): Template | undefined;
   putTemplate(tp: Template): void;
   applySettings(): void;
-  apiHeaders(): Record<string, string>;
   addMtCost(model: string, usage: unknown): void;
   openSettings(): void;
   /** 开关说话人识别时通知(实时会话的流水线) */
@@ -206,25 +206,19 @@ async function spkJudge() {
   const ss = state.curSess;
   if (!state.spk || spkJudging || !ss) return;
   D.applySettings();
-  if (!cfg.hasKey) return spkMsg(t("spk.needKey"));
   spkJudging = true; renderSpk(); spkBar(null);
   const t0 = Date.now(), tick = () => spkMsg(t("spk.judging", { s: Math.round((Date.now() - t0) / 1000), n: lines.length })), timer = setInterval(tick, 1000); tick();
   try {
     const g = cfg.glossary, tl = lines.filter((l) => l.ms != null && (l.src || l.raw));
     const jl: JudgeLine[] = tl.map((l) => ({ id: l.id, s: l.ms! / 1000, e: l.endMs! / 1000, text: l.src || l.raw, voice: l.spkV || [], near: l.spkNear }));
-    const r = await judgeSpeakers({
+    const model = cfg.ctModel;
+    const { output: r, usage } = await judgeSpeakers(model, {
       lines: jl,
       groups: (() => { const lm = spkLibMatch(); return state.spk!.groups!.map((gr, k) => ({ k, name: (state.spk!.names[k] || "").trim(), dur: gr.dur, lib: lm[k] || undefined })); })(),
       description: cfg.tpl.description || "", spkNotes: cfg.tpl.spkNotes || "", people: g.people,
       share: SPK_SHARE,
-    }, async (system, user, schema) => {
-      const res = await fetch(cfg.apiBase + "/chat/completions", { method: "POST", headers: D.apiHeaders(), body: JSON.stringify({
-        model: cfg.ctModel, reasoning_effort: "medium", messages: [{ role: "system", content: system }, { role: "user", content: user }],
-        response_format: { type: "json_schema", json_schema: { name: "speakers", strict: true, schema } } }) });
-      if (!res.ok) throw new Error(`${res.status}: ${(await res.text()).slice(0, 200)}`);
-      const data = await res.json(); D.addMtCost(cfg.ctModel, data.usage);
-      return JSON.parse(data.choices[0].message.content);
     });
+    for (const u of usage) D.addMtCost(u.model || model, u.usage);
     if (state.curSess !== ss) return;
     const names = reconcileGroupNames(jl, r, SPK_SHARE, state.spk!.groups!.length); // 组名和逐句判定对齐,重名且没句子支持的清空
     state.spk!.llm = { names, lines: [...r.lines].map(([id, v]): [number, string, Basis] => [id, v.who, v.basis]), at: Date.now() };

@@ -15,4 +15,6 @@ export default defineConfig(({ mode }) => ({
   // @ffmpeg/ffmpeg 的 worker 不能被预打包
   optimizeDeps: { exclude: ["@ffmpeg/ffmpeg", "@ffmpeg/util"] },
   build: { target: "es2022" },
+  // 开发时 /api/* 转给本机的 Tsuji 服务器(npm run dev:server),WebSocket(/api/asr)一起转
+  server: { proxy: { "/api": { target: "http://127.0.0.1:8787", ws: true, rewrite: (p) => p.replace(/^\/api/, "") } } },
 }));

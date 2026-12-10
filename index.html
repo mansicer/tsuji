@@ -21,7 +21,6 @@
 <div class="view listView" id="viewHome" hidden>
   <div class="scroll"><div class="wrap">
     <div class="hint i-info" data-i18n="home.sessIntro"></div>
-    <div class="hint i-alert" id="noKey" hidden data-i18n="home.noKey"></div>
     <div class="btns">
       <button class="btn primary i-plus" id="newSession" data-i18n="home.newSession"></button>
     </div>
@@ -113,6 +112,7 @@
     <div class="pane" id="draftPane">
       <div class="scroll"><div class="wrap">
         <label><span data-i18n="draft.name"></span><input type="text" id="dName"></label>
+        <label class="check" id="dServerBox"><input type="checkbox" id="dServer" checked> <span data-i18n="draft.server"></span></label>
         <div class="two">
           <label><span data-i18n="draft.source"></span><select id="dSource" class="srcLangs"></select></label>
           <label><span data-i18n="draft.target"></span><select id="dTarget" class="tgtLangs"></select></label>
@@ -152,7 +152,7 @@
         <option value="gpt-6.1-sol">gpt-6.1-sol</option>
         <option value="gpt-6-luna">gpt-6-luna</option>
       </select><small id="ctModelHint"></small></label>
-    <label><span data-i18n="set.apiKey"></span><input type="password" id="apiKey" autocomplete="off" placeholder="sk-..."><small data-i18n="set.keyHint"></small></label>
+    <div class="btns" id="logoutBox" hidden><span class="hint" id="whoami"></span><button class="btn i-x" id="logout" data-i18n="set.logout"></button></div>
   </section>
 
   <section id="langSec" class="sess">
@@ -249,9 +249,21 @@
 
   <section>
     <h3 class="i-wrench" data-i18n="sec.adv"></h3>
-    <label><span data-i18n="set.apiBase"></span> <input type="text" id="apiBase" placeholder="https://api.openai.com/v1"></label>
     <div class="hint" id="buildVer"></div>
   </section>
+</div>
+
+<div id="srvWarn" class="i-alert" hidden><span id="srvWarnText"></span><button type="button" class="btn" id="srvRetry" data-i18n="srv.retry"></button></div>
+
+<div id="login" hidden>
+  <form class="card" id="loginForm" autocomplete="on">
+    <h2 class="i-users" data-i18n="login.title"></h2>
+    <p class="hint" data-i18n="login.intro"></p>
+    <label><span data-i18n="login.password"></span><input type="password" id="loginPw" autocomplete="current-password" required></label>
+    <label><span data-i18n="login.name"></span><input type="text" id="loginName" autocomplete="username" maxlength="40" data-i18n-ph="login.namePh"><small data-i18n="login.nameHint"></small></label>
+    <div class="hint i-alert" id="loginErr" hidden></div>
+    <button type="submit" class="btn primary i-check" id="loginGo" data-i18n="login.go"></button>
+  </form>
 </div>
 
 <script type="module" src="/src/main.ts"></script>

@@ -1,27 +1,28 @@
-// 实时说话人的 GPT 判定循环:按 nextJudgeDelay 的自适应节奏,把上次调用之后的新字幕(+ 几句旧句作上下文)+ 各组摘要发给 GPT,
+// 实时说话人的 GPT 判定循环(提示词由服务器拼,见 docs/server-api.md 的 /speakers/live):按 nextJudgeDelay 的自适应节奏,把上次调用之后的新字幕(+ 几句旧句作上下文)+ 各组摘要发给 GPT,
 // 拿回每组的名字和依据,经 propose()(applyNames 优先级)写回。只在实时收听时运行;出错只退避,不往界面抛
 import type { GlossEntry } from "../glossary";
 import type { Template } from "../state";
 import type { Usage } from "../cost";
+import { liveJudge } from "../api";
 import { detectCue, nextJudgeDelay, JUDGE_SCHED, type JudgeCall, type NameSrc, type SchedEvent, type UncWin } from "./live-schedule";
+import { locked, type JudgeApiGroup, type JudgeApiLine } from "../shared/live-judge-prompt";
 
-/** spk/live.ts 的 LiveSpkApi 里本模块用到的部分(见 docs/live-speaker.md,结构相同即可) */
-export interface JudgeApiGroup { id: number; letter: string; name: string | null; src: NameSrc | null; dur: number }
-export interface JudgeApiLine { id: number; text: string; g: number | null; aStart: number }
+// 提示词在 shared/live-judge-prompt.ts,由服务器拼;这里只留循环和回复解析
+export type { JudgeApiGroup, JudgeApiLine };
 export interface LiveJudgeApi {
   groups(): JudgeApiGroup[];
   linesSince(at: number): JudgeApiLine[];
   events(): SchedEvent[];
   propose(p: { id: number; name: string; src: NameSrc }[]): { changed: boolean };
 }
-export interface LiveJudgeCfg { ctModel: string; apiBase: string; tpl: Pick<Template, "description" | "spkNotes"> & Partial<Pick<Template, "source">>; glossary: { people: GlossEntry[] } }
+export interface LiveJudgeCfg { ctModel: string; tpl: Pick<Template, "description" | "spkNotes"> & Partial<Pick<Template, "source">>; glossary: { people: GlossEntry[] } }
 export interface LiveJudgeDeps {
   api: () => LiveJudgeApi | null;
   cfg: () => LiveJudgeCfg;
-  apiHeaders: () => Record<string, string>;
   addMtCost: (model: string, u: Usage | undefined) => void;
   /** 墙钟 ms(和 events() 的 at 同一来源);测试里换成假时钟 */
   now?: () => number;
+  /** 换掉发请求用的 fetch(单元测试);默认用全局 fetch 调服务器 /speakers/live */
   fetch?: typeof fetch;
 }
 
@@ -46,50 +47,6 @@ export const LIVE_JUDGE = {
   /** 推理强度:窗口小、调用频繁,用 low(文件判定一次判全部,用 medium) */
   effort: "low",
 };
-
-type Evidence = "intro" | "called" | "context" | "none";
-const EVIDENCE: Evidence[] = ["intro", "called", "context", "none"];
-
-const SYSTEM = `You name the speakers of a live recording (radio show, talk, meeting) while it is happening.
-A speaker-embedding model clusters voices into groups A, B, C, ... A group is usually one person but can mix people with similar voices. You get a summary of every group (seconds of speech, current name and where it came from), a few earlier lines you have already seen (context only), and the new subtitle lines since your previous call, each tagged with its group ("[B]", or "[B: Name]" when the group is already named, "[?]" when no group yet). A line you saw earlier as "[?]" may come again among the new lines once its group is known.
-For each group decide its name:
-- evidence "intro": in the new lines the group's speaker introduces themself by name.
-- evidence "called": someone addresses this person by name and the group's speaker answers right after (the call may be in an earlier context line, the answer in a new line).
-- evidence "context": strong but indirect evidence (hosting/reading the script as the known host, speaker cues from the template, turn-taking). Use only when fairly sure.
-- evidence "none" with name null: no new evidence. This is the normal answer; keep a group's current name by returning null/none unless these lines clearly show it is wrong.
-Rules:
-- Change a name only with clear evidence in these lines. Prefer no name over a wrong one; never invent names.
-- {PEOPLE}
-- Never rename a group marked "locked" (named by the user or matched to a saved voiceprint); return null/none for it.
-- A voice actor's own voice can belong to the character they play (and vice versa): pick the actor or character name according to how people introduce themselves in this recording.
-- Two groups may be the same person. Return one entry per listed group, using its letter as id.`;
-
-const SCHEMA = {
-  type: "object", additionalProperties: false, required: ["groups"],
-  properties: {
-    groups: { type: "array", items: { type: "object", additionalProperties: false, required: ["id", "name", "evidence"],
-      properties: { id: { type: "string" }, name: { type: ["string", "null"] }, evidence: { type: "string", enum: EVIDENCE } } } },
-  },
-};
-
-const SRC_LABEL: Record<NameSrc, string> = { manual: "named by user", library: "voice library match", "gpt-evidence": "from your earlier evidence", "gpt-guess": "your earlier guess" };
-const locked = (g: JudgeApiGroup) => g.src === "manual" || g.src === "library";
-
-/** 组摘要 + 上下文旧句 + 新句 → user 消息 */
-export function liveJudgePrompt(c: LiveJudgeCfg, groups: JudgeApiGroup[], lines: JudgeApiLine[], ctx: JudgeApiLine[] = []): string {
-  const people = c.glossary.people.map((p) => "- " + [p.src, p.reading && "reading: " + p.reading, p.tgt && "translation: " + p.tgt, p.notes && "notes: " + p.notes].filter(Boolean).join(" | ")).join("\n");
-  const gs = groups.map((g) => `- ${g.letter}: ${Math.round(g.dur)} s of speech, ` + (g.name ? `name: ${g.name} (${g.src ? SRC_LABEL[g.src] : "?"})` : "unnamed") + (locked(g) ? ", locked" : "")).join("\n");
-  const by = new Map(groups.map((g) => [g.id, g]));
-  const tag = (id: number | null) => { const g = id == null ? null : by.get(id); return !g ? "[?]" : g.name ? `[${g.letter}: ${g.name}]` : `[${g.letter}]`; };
-  return [
-    c.tpl.description && "Background:\n" + c.tpl.description,
-    c.tpl.spkNotes && "Speaker cues:\n" + c.tpl.spkNotes,
-    "Known people:\n" + (people || "(none)"),
-    "Voice groups:\n" + gs,
-    ctx.length && "Earlier lines (context only, already judged):\n" + ctx.map((l) => `${tag(l.g)} ${l.text}`).join("\n"),
-    "New lines:\n" + lines.map((l) => `${tag(l.g)} ${l.text}`).join("\n"),
-  ].filter(Boolean).join("\n\n");
-}
 
 /** GPT 回复 → 提案。有出演者名单时只收名单里的名字(读音/译文也认,换成原文);没有名单时只收 intro/called;锁定的组不提 */
 export function parseLiveJudge(r: unknown, groups: JudgeApiGroup[], people: GlossEntry[]): { id: number; name: string; src: NameSrc }[] {
@@ -181,15 +138,14 @@ async function run(api: LiveJudgeApi, groups: JudgeApiGroup[], b: Batch, at: num
   busy = true; ctrl = new AbortController();
   try {
     const people = c.glossary.people;
-    const sys = SYSTEM.replace("{PEOPLE}", people.length ? "Use only names from the known people list, spelled exactly as listed (original spelling)." : "There is no known people list: give a name only when someone states it in these lines (intro/called).");
-    const res = await (deps.fetch || fetch)(c.apiBase + "/chat/completions", { method: "POST", headers: deps.apiHeaders(), signal: ctrl.signal, body: JSON.stringify({
-      model: c.ctModel, reasoning_effort: LIVE_JUDGE.effort, messages: [{ role: "system", content: sys }, { role: "user", content: liveJudgePrompt(c, groups, sent, b.ctx) }],
-      response_format: { type: "json_schema", json_schema: { name: "live_speakers", strict: true, schema: SCHEMA } } }) });
-    if (!res.ok) throw new Error(`${res.status}: ${(await res.text()).slice(0, 200)}`);
-    const data = await res.json();
-    deps.addMtCost(c.ctModel, data.usage);
+    const data = await liveJudge({
+      model: c.ctModel, effort: LIVE_JUDGE.effort,
+      tpl: { description: c.tpl.description || "", spkNotes: c.tpl.spkNotes || "", ...(c.tpl.source ? { source: c.tpl.source } : {}) },
+      people, groups, lines: sent, ctx: b.ctx,
+    }, ctrl.signal, deps.fetch);
+    for (const u of data.usage || []) deps.addMtCost(u.model || c.ctModel, u.usage);
     if (my !== gen) return;
-    const props = parseLiveJudge(JSON.parse(data.choices[0].message.content), groups, people);
+    const props = parseLiveJudge(data.result, groups, people);
     if (my !== gen || api !== curApi) return;
     const changed = props.length ? api.propose(props).changed : false;
     calls.push({ at, changed });

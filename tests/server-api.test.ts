@@ -1,0 +1,194 @@
+// Tsuji 服务器:起一个假上游(HTTP + Realtime WebSocket),逐个接口验证转发、提示词、usage 和权限
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WebSocket, WebSocketServer } from "ws";
+import { createApp } from "../server/app";
+import { SYSTEM } from "../src/prompts";
+import { parseGlossary } from "../src/glossary";
+
+interface Seen { path: string; headers: IncomingMessage["headers"]; body: any }
+let seen: Seen[] = [];
+let reply: (s: Seen, res: ServerResponse) => void;
+const USAGE = { prompt_tokens: 10, completion_tokens: 5, billed_to: "chatgpt_subscription" };
+const chatJson = (res: ServerResponse, content: unknown) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ choices: [{ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }], usage: USAGE })); };
+
+let up: Server, wssUp: WebSocketServer, app: Server, base: string, dir: string;
+const upMsgs: string[] = [];
+let upHeaders: IncomingMessage["headers"] = {};
+
+beforeAll(async () => {
+  up = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => { const s = { path: req.url!, headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString() || "{}") }; seen.push(s); reply(s, res); });
+  });
+  wssUp = new WebSocketServer({ server: up });
+  wssUp.on("connection", (ws, req) => {
+    upHeaders = req.headers;
+    ws.on("message", (d) => { upMsgs.push(d.toString()); ws.send(JSON.stringify({ type: "echo", n: upMsgs.length })); });
+  });
+  await new Promise<void>((r) => up.listen(0, "127.0.0.1", r));
+  const upBase = `http://127.0.0.1:${(up.address() as AddressInfo).port}/v1`;
+  dir = await mkdtemp(join(tmpdir(), "tsuji-srv-"));
+  await writeFile(join(dir, "key"), "sk-test\n");
+  app = createApp({ dataDir: join(dir, "data"), textApi: upBase, textKeyFile: join(dir, "key"), realtimeApi: upBase, realtimeKeyFile: join(dir, "key"), userHeader: "Remote-User", creatorResume: true });
+  await new Promise<void>((r) => app.listen(0, "127.0.0.1", r));
+  base = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
+});
+afterAll(async () => {
+  app.close(); wssUp.close(); up.close();
+  await rm(dir, { recursive: true, force: true });
+});
+beforeEach(() => { seen = []; reply = (_s, res) => chatJson(res, {}); });
+
+const as = (user: string | null): Record<string, string> => (user ? { "Remote-User": user } : {});
+const post = (path: string, body: unknown, user: string | null = "alice", extra: Record<string, string> = {}) =>
+  fetch(base + path, { method: "POST", headers: { "Content-Type": "application/json", ...as(user), ...extra }, body: JSON.stringify(body) });
+const sse = (txt: string) => txt.split("\n\n").filter((c) => c.startsWith("data:")).map((c) => JSON.parse(c.slice(5)));
+
+describe("config 和权限", () => {
+  it("GET /config 返回用户、模型和默认值", async () => {
+    const r = await fetch(base + "/config", { headers: as("alice") });
+    const j = await r.json();
+    expect(j.user).toBe("alice");
+    expect(j.defaults).toEqual({ asr: "gpt-live-transcribe", mt: "gpt-6-luna", ct: "gpt-6.1-sol", mtEffort: "medium" });
+    expect(j.models.asr).toContain("gpt-transcribe");
+  });
+  it("没有用户头时 401", async () => {
+    expect((await fetch(base + "/config")).status).toBe(401);
+    expect((await post("/translate", {}, null)).status).toBe(401);
+  });
+});
+
+describe("模板", () => {
+  it("增改删,按用户隔离", async () => {
+    const put = (u: string, id: string, b: unknown) => fetch(base + "/templates/" + id, { method: "PUT", headers: as(u), body: JSON.stringify(b) });
+    const list = async (u: string) => (await (await fetch(base + "/templates", { headers: as(u) })).json()).templates;
+    const r = await (await put("alice", "t1", { name: "A", source: "ja", target: "zh-Hans", glossary: "" })).json();
+    expect(r.template).toMatchObject({ id: "t1", name: "A", scope: "server" });
+    expect(typeof r.template.updatedAt).toBe("number");
+    await put("alice", "t1", { name: "A2", updatedAt: 5 });
+    await put("bob", "t9", { name: "B" });
+    expect(await list("alice")).toEqual([{ name: "A2", updatedAt: 5, id: "t1", scope: "server" }]);
+    expect((await list("bob")).map((t: any) => t.id)).toEqual(["t9"]);
+    expect((await fetch(base + "/templates/t1", { method: "DELETE", headers: as("alice") })).status).toBe(200);
+    expect(await list("alice")).toEqual([]);
+    expect((await fetch(base + "/templates")).status).toBe(401);
+  });
+});
+
+describe("/translate", () => {
+  const tpl = { name: "Show", source: "ja", target: "zh-Hans", description: "bg", style: "st", asrPrompt: "", glossary: "@羊宮 | ようみや | 羊宫\n用語 | | 术语" };
+  it("提示词和原客户端一致,usage 原样带回", async () => {
+    reply = (_s, res) => chatJson(res, { items: [{ id: 3, src: "a", tgt: "b" }], memory: { add: ["n"], drop: [] } });
+    const r = await post("/translate", { model: "gpt-6-luna", effort: "low", tpl, memo: ["old"], context: [{ src: "x", tgt: "y" }], segments: [{ id: 3, asr: "あ" }] });
+    const j = await r.json();
+    expect(j).toEqual({ items: [{ id: 3, src: "a", tgt: "b" }], memory: { add: ["n"], drop: [] }, usage: [{ model: "gpt-6-luna", usage: USAGE }] });
+    const b = seen[0].body;
+    expect(seen[0].path).toBe("/v1/chat/completions");
+    expect(seen[0].headers.authorization).toBe("Bearer sk-test");
+    expect(b.model).toBe("gpt-6-luna"); expect(b.reasoning_effort).toBe("low");
+    expect(b.messages[0].content).toBe(SYSTEM({ tpl, glossary: parseGlossary(tpl.glossary) }, "Japanese", "Simplified Chinese"));
+    expect(b.messages[1].content).toBe(`Running notes:\n[1] old\n\nRecent context (already translated, reference only):\nx → y\n\nNew ASR segments:\n[{"id":3,"asr":"あ"}]`);
+    expect(b.response_format.json_schema.name).toBe("subtitles");
+  });
+  it("不在列表里的模型 400,上游错误透传", async () => {
+    expect((await post("/translate", { model: "gpt-evil", tpl, memo: [], context: [], segments: [] })).status).toBe(400);
+    expect(seen.length).toBe(0);
+    reply = (_s, res) => { res.writeHead(429); res.end("slow down"); };
+    const r = await post("/translate", { model: "gpt-6-luna", tpl, memo: [], context: [], segments: [] });
+    expect(r.status).toBe(429); expect((await r.json()).error).toBe("slow down");
+  });
+});
+
+describe("/creator", () => {
+  it("SSE 原样转发,带上 X-Relay-Job;resume 发 relay_resume", async () => {
+    const stream = 'data: {"type":"response.output_text.delta","delta":"{"}\n\ndata: {"type":"response.completed","response":{"output":[]}}\n\n';
+    reply = (_s, res) => { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.write(stream.slice(0, 20)); setTimeout(() => res.end(stream.slice(20)), 20); };
+    const r = await post("/creator", { model: "gpt-6.1-sol", uiLang: "en", text: "hi", files: ["a.pdf"], parts: [{ type: "input_text", text: "P" }], past: [{ role: "user", text: "u0" }, { role: "ai", text: "a0" }], draft: { name: "d" } }, "alice", { "X-Relay-Job": "job1" });
+    expect(r.headers.get("content-type")).toContain("text/event-stream");
+    expect(await r.text()).toBe(stream);
+    const s = seen[0];
+    expect(s.path).toBe("/v1/responses"); expect(s.headers["x-relay-job"]).toBe("job1");
+    expect(s.body.stream).toBe(true); expect(s.body.instructions).toContain("written in English");
+    expect(s.body.text.format.name).toBe("template_turn"); expect(s.body.tools).toEqual([{ type: "web_search" }]);
+    expect(s.body.input).toEqual([
+      { role: "user", content: [{ type: "input_text", text: "u0" }] },
+      { role: "assistant", content: [{ type: "output_text", text: "a0" }] },
+      { role: "user", content: [{ type: "input_text", text: 'hi\n\n(Attached: a.pdf)\n\n---\nCurrent draft (JSON; may include the user\'s manual edits):\n{"name":"d"}' }, { type: "input_text", text: "P" }] },
+    ]);
+    seen = [];
+    await (await post("/creator", { resume: true }, "alice", { "X-Relay-Job": "job1" })).text();
+    expect(seen[0].body).toEqual({ relay_resume: true }); expect(seen[0].headers["x-relay-job"]).toBe("job1");
+  });
+});
+
+describe("说话人", () => {
+  it("/speakers/judge 跑 judgeSpeakers,lines 写成数组", async () => {
+    reply = (_s, res) => chatJson(res, { groups: [{ group: "G1", name: "Aki", evidence: [1] }], lines: [{ id: 1, who: "Aki", basis: "self_intro" }] });
+    const input = { lines: [{ id: 1, s: 0, e: 1, text: "Aki です", voice: [[0, 1]] }], groups: [{ k: 0, name: "", dur: 10 }], description: "", spkNotes: "", people: [{ src: "Aki", reading: "", tgt: "", notes: "" }], share: 0.6 };
+    const j = await (await post("/speakers/judge", { model: "gpt-6.1-sol", input })).json();
+    expect(j.output).toEqual({ groups: [{ k: 0, name: "Aki", evidence: [1] }], lines: [[1, { who: "Aki", basis: "self_intro" }]] });
+    expect(j.usage).toEqual([{ model: "gpt-6.1-sol", usage: USAGE }]);
+    expect(seen[0].body.reasoning_effort).toBe("medium"); expect(seen[0].body.response_format.json_schema.name).toBe("speakers");
+  });
+  it("/speakers/live 拼提示词,结果原样返回", async () => {
+    reply = (_s, res) => chatJson(res, { groups: [{ id: "A", name: "Aki", evidence: "intro" }] });
+    const j = await (await post("/speakers/live", { model: "gpt-6-luna", effort: "low", tpl: { description: "bg", spkNotes: "" }, people: [], groups: [{ id: 0, letter: "A", name: null, src: null, dur: 5 }], lines: [{ id: 1, text: "Aki です", g: 0, aStart: 0 }], ctx: [] })).json();
+    expect(j.result).toEqual({ groups: [{ id: "A", name: "Aki", evidence: "intro" }] });
+    const b = seen[0].body;
+    expect(b.reasoning_effort).toBe("low"); expect(b.response_format.json_schema.name).toBe("live_speakers");
+    expect(b.messages[0].content).toContain("There is no known people list");
+    expect(b.messages[1].content).toContain("New lines:\n[A] Aki です");
+  });
+});
+
+describe("/recap", () => {
+  it("分段时依次发 step 事件,最后 done 带全部 usage", async () => {
+    let n = 0;
+    reply = (_s, res) => chatJson(res, "note" + ++n);
+    const rows = Array.from({ length: 40 }, (_, i) => `0:${i} | 原文テキスト${i} | 译文${i}`);
+    const r = await post("/recap", { model: "gpt-6.1-sol", tpl: { name: "Show", target: "en", glossary: "" }, rows, budget: 200 });
+    const evs = sse(await r.text());
+    const steps = evs.filter((e) => e.type === "step");
+    expect(steps[0]).toEqual({ type: "step", kind: "part", i: 1, n: steps.length - 1 });
+    expect(steps.at(-1)).toEqual({ type: "step", kind: "merge", n: steps.length - 1 });
+    const done = evs.at(-1);
+    expect(done.type).toBe("done"); expect(done.text).toBe("note" + n); expect(done.usage.length).toBe(n);
+  });
+  it("上游出错时发 error 事件", async () => {
+    reply = (_s, res) => { res.writeHead(500); res.end("boom"); };
+    const evs = sse(await (await post("/recap", { model: "gpt-6.1-sol", tpl: {}, rows: ["a"] })).text());
+    expect(evs).toEqual([{ type: "error", error: "boom" }]);
+  });
+});
+
+describe("/asr", () => {
+  const open = (q: string, user: string | null = "alice") => new WebSocket(base.replace("http", "ws") + "/asr" + q, { headers: as(user) });
+  it("转发两个方向,强制识别模型,上游打开前的消息先缓存", async () => {
+    upMsgs.length = 0;
+    const ws = open("?model=gpt-transcribe");
+    const got: any[] = [];
+    ws.on("message", (d) => got.push(JSON.parse(d.toString())));
+    await new Promise((r) => ws.on("open", r));
+    ws.send(JSON.stringify({ type: "session.update", session: { type: "transcription", audio: { input: { transcription: { model: "gpt-live-transcribe", language: "ja" } } } } }));
+    ws.send(JSON.stringify({ type: "input_audio_buffer.append", audio: "AAA" }));
+    await new Promise<void>((r) => { const t = setInterval(() => { if (got.length >= 2) { clearInterval(t); r(); } }, 10); });
+    expect(upHeaders.authorization).toBe("Bearer sk-test");
+    expect(JSON.parse(upMsgs[0]).session.audio.input.transcription).toEqual({ model: "gpt-transcribe", language: "ja" });
+    expect(JSON.parse(upMsgs[1])).toEqual({ type: "input_audio_buffer.append", audio: "AAA" });
+    expect(got).toEqual([{ type: "echo", n: 1 }, { type: "echo", n: 2 }]);
+    const closed = new Promise((r) => ws.on("close", r));
+    for (const c of wssUp.clients) c.close(1000, "bye");
+    await closed;
+  });
+  it("模型不对或没登录时拒绝握手", async () => {
+    const fail = (ws: WebSocket) => new Promise<number>((r) => ws.on("unexpected-response", (_q, res) => r(res.statusCode!)));
+    expect(await fail(open("?model=gpt-evil"))).toBe(400);
+    expect(await fail(open("?model=gpt-transcribe", null))).toBe(401);
+  });
+});

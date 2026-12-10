@@ -1,8 +1,9 @@
 node_modules/
 dist/
-.vercel/
 .env.local
 public/models/
 .env.selfhost
 test-results/
 playwright-report/
+dist-server/
+data/

@@ -294,12 +294,12 @@ test.describe.serial("live speaker identification", () => {
       const prev = window.fetch; (window as any).__judge = [];
       window.fetch = async (url, opt) => {
         const body = opt && typeof opt.body === "string" ? JSON.parse(opt.body) : null;
-        if (!body || body.response_format?.json_schema?.name !== "live_speakers") return prev(url, opt);
-        const user: string = body.messages[1].content, votes: Record<string, Record<string, number>> = {};
-        for (const m of user.matchAll(/^\[([A-Z]+)(?::[^\]]*)?\] (.+)$/gm)) { const v = who[m[2].trim()]; if (v) ((votes[m[1]] ||= {})[v] = (votes[m[1]][v] || 0) + 1); }
+        if (!body || !String(url).includes("/api/speakers/live")) return prev(url, opt);
+        const letter = new Map(body.groups.map((g: any) => [g.id, g.letter])), votes: Record<string, Record<string, number>> = {}, user = body.lines;
+        for (const l of body.lines) { const g = letter.get(l.g) as string | undefined, v = who[l.text.trim()]; if (g && v) ((votes[g] ||= {})[v] = (votes[g][v] || 0) + 1); }
         const groups = Object.entries(votes).map(([id, c]) => ({ id, name: names[Object.entries(c).sort((a, b) => b[1] - a[1])[0][0]], evidence: "intro" }));
         (window as any).__judge.push({ user, groups });
-        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ groups }) } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }), { status: 200 });
+        return new Response(JSON.stringify({ result: { groups }, usage: [{ model: body.model, usage: { prompt_tokens: 1, completion_tokens: 1 } }] }), { status: 200 });
       };
     }, [Object.fromEntries(CONV2.map((x) => [x.text, x.voice])), NAMES] as const);
     await page.click("#go");

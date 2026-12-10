@@ -1,0 +1,122 @@
+// 不同部署方式(docs/server-api.md「Deployment modes」):密码登录、识别直连 OpenAI(token 模式)、没有服务器模板
+import { test, expect, openApp, useConfig, start, say, translated, lines } from "./fixtures";
+
+test("password login: 401 shows the login dialog, signing in makes the app usable, sign out returns to it", async ({ page }) => {
+  await useConfig(page, { password: "pw" });
+  const errors = await openApp(page);
+  await expect(page.locator("#login")).toBeVisible();
+  await page.fill("#loginPw", "nope");
+  await page.click("#loginGo");
+  await expect(page.locator("#loginErr")).toHaveText("Wrong password.");
+  await page.fill("#loginPw", "pw");
+  await page.fill("#loginName", "alice");
+  await page.click("#loginGo");
+  await expect(page.locator("#login")).toBeHidden();
+  expect(await page.evaluate(() => window.__api.filter((x) => x === "GET /config").length)).toBe(2); // 登录后重新取配置
+  expect(await page.evaluate(() => localStorage.getItem("jls.loginName"))).toBe("alice");
+  await page.click("#openSettings");
+  await expect(page.locator("#logoutBox")).toBeVisible();
+  await expect(page.locator("#whoami")).toHaveText("Signed in as alice");
+  await page.click("#closeSettings");
+  await start(page); await say(page, "テスト");
+  await translated(page, 1);
+  expect(await lines(page)).toContainEqual(["テスト", "T:テスト"]);
+  await page.click("#go");
+  await page.click("#openSettings");
+  await page.click("#logout");
+  await page.waitForFunction(() => window.__t);
+  await expect(page.locator("#login")).toBeVisible();
+  await expect(page.locator("#loginName")).toHaveValue("alice");
+  expect(errors).toEqual([]);
+});
+
+test("self-hosted: no login dialog and no sign-out", async ({ page }) => {
+  await openApp(page);
+  await page.click("#openSettings");
+  await expect(page.locator("#logoutBox")).toBeHidden();
+  await expect(page.locator("#login")).toBeHidden();
+});
+
+test("token mode: the browser gets a client secret and connects to OpenAI with it, a fresh one per reconnect", async ({ page }) => {
+  await useConfig(page, { asrMode: "token" });
+  const errors = await openApp(page);
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await start(page);
+  const ws = await page.evaluate(() => ({ url: window.__ws.url, protocols: window.__ws.protocols, sent: window.__ws.sent.map((m: string) => JSON.parse(m).type) }));
+  expect(ws.url).toBe("wss://api.openai.com/v1/realtime?intent=transcription");
+  expect(ws.protocols).toEqual(["realtime", "openai-insecure-api-key.ek_test1"]);
+  expect(ws.sent).not.toContain("session.update"); // 配置在令牌里,不发自己的模型
+  const tok = await page.evaluate(() => window.__tokens[0]);
+  expect(tok.model).toBe("gpt-transcribe"); // 会话 A 的设置
+  expect(tok.session.type).toBe("transcription");
+  expect(tok.session.audio.input.format).toEqual({ type: "audio/pcm", rate: 24000 });
+  await say(page, "テスト");
+  await translated(page, 1);
+  expect(await lines(page)).toContainEqual(["テスト", "T:テスト"]);
+  // 断线重连:再要一个新令牌
+  await page.evaluate(() => { const w = window.__ws; w.readyState = 3; w.onclose({ code: 1006, reason: "" }); });
+  await page.waitForFunction(() => window.__wss.length === 2 && window.__ws.readyState === 1);
+  expect(await page.evaluate(() => [window.__tokens.length, window.__ws.protocols[1]])).toEqual([2, "openai-insecure-api-key.ek_test2"]);
+  await page.click("#go");
+  expect(errors).toEqual([]);
+});
+
+test("relay mode still sends session.update over the server's /asr", async ({ page }) => {
+  await openApp(page);
+  await start(page);
+  const ws = await page.evaluate(() => ({ url: window.__ws.url, protocols: window.__ws.protocols, first: JSON.parse(window.__ws.sent[0]) }));
+  expect(ws.url).toMatch(/\/api\/asr\?model=gpt-transcribe$/);
+  expect(ws.protocols).toEqual([]);
+  expect(ws.first.type).toBe("session.update");
+  expect(ws.first.session.audio.input.transcription.model).toBe("gpt-transcribe");
+  expect(await page.evaluate(() => window.__tokens.length)).toBe(0);
+});
+
+test("without server templates: no save-on-server option, no scope badges, no template requests", async ({ page }) => {
+  await useConfig(page, { serverTemplates: false });
+  const errors = await openApp(page);
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await page.click("#toTpl");
+  await page.click("#newTpl");
+  await expect(page.locator("#dServerBox")).toBeHidden();
+  await page.fill("#dName", "本机模板");
+  await page.click("#dSave");
+  await expect(page.locator("#tplList .card:has(h3:has-text('本机模板'))")).toBeVisible();
+  await expect(page.locator("#tplList .tag.scope")).toHaveCount(0);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("jls.templates") || "[]").map((x: any) => x.name))).toContain("本机模板");
+  expect(await page.evaluate(() => window.__api.filter((x) => x.includes("/templates")))).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("without creator resume: one attempt, no X-Relay-Job header", async ({ page }) => {
+  await useConfig(page, { creatorResume: false });
+  await page.addInitScript(() => {
+    const real = window.fetch; (window as any).__creator = [];
+    window.fetch = async (url: any, opt: any) => {
+      if (!String(url).includes("/api/creator")) return real(url, opt);
+      (window as any).__creator.push(opt.headers);
+      throw new TypeError("network down"); // 能续读时会重试,这里不该
+    };
+  });
+  await openApp(page);
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await page.click("#toTpl");
+  await page.click("#newTpl");
+  await page.fill("#chatInput", "做一个模板");
+  await page.click("#chatSend");
+  await expect(page.locator("#chatLog .msg.note").last()).toContainText("network down");
+  const calls = await page.evaluate(() => (window as any).__creator);
+  expect(calls.length).toBe(1);
+  expect(Object.keys(calls[0]).map((k) => k.toLowerCase())).not.toContain("x-relay-job");
+});
+
+test("服务器没配置登录方式:页面上一直留着说明,不弹登录框", async ({ page }) => {
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    window.fetch = async (url: any, opt: any) => String(url).includes("/api/config") ? new Response(JSON.stringify({ error: "server not configured", setup: true }), { status: 401 }) : real(url, opt);
+  });
+  await page.goto("./");
+  await expect(page.locator("#srvWarn")).toBeVisible();
+  await expect(page.locator("#srvWarnText")).toContainText("ACCESS_PASSWORD");
+  await expect(page.locator("#login")).toBeHidden();
+});
