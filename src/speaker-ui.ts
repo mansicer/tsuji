@@ -6,7 +6,7 @@ import { reconcileGroupNames } from "./spk/judge";
 import { judgeSpeakers } from "./api";
 import type { Basis, JudgeLine } from "./spk/judge";
 import { SPK_DIM, spkResample, spkSegments, spkCluster, spkNorm, spkDot, spkSmooth } from "./spk/core";
-import { loadModel, embed, matchAll, f32b64, b64f32 } from "./spk/engine";
+import { loadModel, embed, matchAll, f32b64, b64f32, holdEngine } from "./spk/engine";
 import { t, CJK } from "./i18n";
 import { extractPcm } from "./media";
 import type { ExtractCallbacks } from "./media";
@@ -73,6 +73,7 @@ async function spkAnalyze() {
   if (D.fileJob.active) return spkMsg(t("spk.busy"));
   if (!state.mediaBlob) return spkMsg(t("spk.needMedia"));
   spkBusy = true; renderSpk(); spkBar(0);
+  const release = holdEngine(); // 分析期间不让闲置卸载打断(和实时会话共用一个 Worker)
   try {
     spkMsg(t("spk.loadModel", { pct: 0 }));
     await loadModel((p) => { spkBar(p); spkMsg(t("spk.loadModel", { pct: Math.round(p * 100) })); });
@@ -94,7 +95,7 @@ async function spkAnalyze() {
     state.spk = { sid: ss.id, segs: Float32Array.from(segs.flat()), emb, n, cents: old ? old.cents : null, names: old ? old.names : [] };
     spkRecluster(true); spkSave();
   } catch (e: any) { console.error(e); spkMsg(t("spk.err", { m: e.message || String(e) })); } // any:catch 到的可能是任何值
-  finally { spkBusy = false; spkBar(null); if (state.curSess === ss) renderSpk(); }
+  finally { release(); spkBusy = false; spkBar(null); if (state.curSess === ss) renderSpk(); }
 }
 // 分组:长片段聚类(最多取最长的 600 段),太小的组(少于 3 段且不到 3%)并进最近的组;组按总时长排序。
 // 重新分组后,和旧的组声纹很像的沿用旧名字

@@ -2,7 +2,7 @@
 // 字幕从不等它:标签在声纹算完后才补上,之后重新聚类、改名时就地改 DOM。组存 IndexedDB「lspk:<会话 id>」(质心 base64),
 // 每句的标签随字幕存(saveLines 的 lg / ln / ls / lc)。spk/live-judge.ts 通过 liveSpk() 的接口读组、提名字
 import { liveAudio, onLineAudio } from "../live-audio";
-import { loadModel, embed, engineKind } from "./engine";
+import { loadModel, embed, engineKind, holdEngine, engineLoaded } from "./engine";
 import { SPK_DIM, spkNorm } from "./core";
 import { LIVE_SPK, LiveCore, letterOf, liveLibEntries, f32b64, b64f32 } from "./live-core";
 import type { LiveLibEntry, SavedGroups } from "./live-core";
@@ -52,6 +52,9 @@ const LOAD_RETRY = [2000, 8000, 30_000];
 /** 这个会话存的组:0 还没读(说话人识别关着时不读)、1 在读、2 读完。读完才处理新句子、才存 */
 let lstate = 2;
 const queue: { line: Line; pcm?: Float32Array | null }[] = [];
+/** 收音中占住模型(spk/engine.ts 的 holdEngine);停了释放,闲置一阵后 Worker 被卸掉 */
+let release: (() => void) | null = null;
+const unhold = () => { if (release) release(); release = null; };
 let busy = false, lastRecluster = 0, clockStop = 0, saveTimer: ReturnType<typeof setTimeout> | undefined, pendingSave: (() => void) | null = null;
 let tick: ReturnType<typeof setInterval> | undefined;
 /** 本次收音里出的行 */
@@ -201,7 +204,7 @@ function loadGroups() {
 /** 切换会话(restoreLines 里):清掉上一个会话的状态,读回这个会话存的组 */
 export function liveSpkSession(): void {
   liveSpkFlush();
-  gen++; queue.length = 0; core = new LiveCore(); running = false; ticking(false); runLines = new Set(); cues = []; hist.clear(); savedMsg = ""; closePick(); run.embed = []; run.lag = []; run.lost = 0;
+  gen++; queue.length = 0; core = new LiveCore(); running = false; unhold(); ticking(false); runLines = new Set(); cues = []; hist.clear(); savedMsg = ""; closePick(); run.embed = []; run.lag = []; run.lost = 0;
   const ss = state.curSess; sid = ss && ss.kind !== "file" ? ss.id : null;
   lstate = sid ? 0 : 2;
   $("#lspkSaveBox").hidden = true;
@@ -213,6 +216,8 @@ export function liveSpkStart(): void {
   if (!sid || !state.curSess || state.curSess.id !== sid || !spkOn() || running) return;
   running = true; runLines = new Set(); savedMsg = ""; run.embed = []; run.lag = []; run.lost = 0; $("#lspkSaveBox").hidden = true;
   if (failed && !loading) loadFails = 0; // 上次加载失败:这次开始收音再试一轮
+  unhold(); release = holdEngine();
+  if (ready && !loading && !engineLoaded()) ready = false; // 闲置时 Worker 被卸掉了:重新加载(显示进度)
   loadGroups(); ensureModel(); ticking(true); ui();
 }
 /** 停止收音时(在 liveAudio.stop() 之前):还在排队的句子先把音频切出来,停了也能算完 */
@@ -220,12 +225,12 @@ export function liveSpkStop(): void {
   if (!running) return;
   clockStop = liveAudio.now();
   for (const q of queue) if (q.pcm === undefined) q.pcm = cut(q.line);
-  running = false; ticking(false); clearTimeout(retryTimer); pump(); ui();
+  running = false; unhold(); ticking(false); clearTimeout(retryTimer); pump(); ui();
 }
 /** 设置里开关说话人识别 */
 export function liveSpkToggle(on: boolean): void {
   if (on) { loadGroups(); if (state.running) liveSpkStart(); }
-  else if (running) { running = false; queue.length = 0; gen++; ticking(false); clearTimeout(retryTimer); }
+  else if (running) { running = false; unhold(); queue.length = 0; gen++; ticking(false); clearTimeout(retryTimer); }
   ui();
 }
 /** 清空记录:组也清掉 */

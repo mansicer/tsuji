@@ -12,7 +12,7 @@ const H = vi.hoisted(() => {
     getImpl: null as null | ((k: string) => Promise<unknown>),
     loadImpl: (() => Promise.resolve()) as () => Promise<void>,
     embedImpl: null as null | ((pcm: Float32Array) => Promise<Float32Array>),
-    embeds: 0, loads: 0,
+    embeds: 0, loads: 0, holds: 0, engineLoaded: true,
     spkOn: true, now: 0, onLine: null as null | ((l: any) => void),
     state: { running: true, curSess: null as any, sessions: [] as any[] },
     lines: [] as any[], who: new Map<number, number>(),
@@ -28,6 +28,8 @@ vi.mock("../src/spk/engine", () => ({
   loadModel: () => { H.loads++; return H.loadImpl(); },
   embed: (pcm: Float32Array) => { H.embeds++; return H.embedImpl!(pcm); },
   engineKind: () => Promise.resolve("worker"),
+  holdEngine: () => { H.holds++; return () => { H.holds--; }; },
+  engineLoaded: () => H.engineLoaded,
 }));
 vi.mock("../src/speaker-ui", () => ({ spkOn: () => H.spkOn, SPK_COLORS: ["#000"] }));
 vi.mock("../src/i18n", () => ({ t: (k: string) => k, CJK: /[぀-鿿]/ }));
@@ -73,7 +75,7 @@ const lspkKeys = () => [...H.db.keys()].filter((k) => k.startsWith("lspk:"));
 beforeEach(async () => {
   vi.useFakeTimers();
   vi.stubGlobal("document", { addEventListener() {}, removeEventListener() {}, body: { append() {} } });
-  H.db.clear(); H.gets.length = 0; H.puts.length = 0; H.getImpl = null; H.embeds = H.loads = 0; H.spkOn = true; H.now = 0;
+  H.db.clear(); H.gets.length = 0; H.puts.length = 0; H.getImpl = null; H.embeds = H.loads = H.holds = 0; H.engineLoaded = true; H.spkOn = true; H.now = 0;
   H.loadImpl = () => Promise.resolve();
   H.embedImpl = (pcm) => Promise.resolve(voice(pcm[0]));
   H.state.running = true; H.state.sessions = [sess("s1"), sess("s2")]; H.state.curSess = null; H.lines.length = 0; H.who.clear();
@@ -152,6 +154,20 @@ describe("session switch and saving", () => {
     L.liveSpkStart(); await flush();
     L.liveSpkToggle(false);
     expect(vi.getTimerCount()).toBe(base);
+  });
+
+  it("holds the engine only while listening; reloads (with progress) after an idle teardown", async () => {
+    use("s1"); await flush();
+    L.liveSpkStart(); await flush();
+    expect(H.holds).toBe(1); const loads = H.loads;
+    L.liveSpkStop(); expect(H.holds).toBe(0);
+    L.liveSpkStart(); await flush(); expect(H.loads).toBe(loads); // 模型还在:不重新加载
+    L.liveSpkToggle(false); expect(H.holds).toBe(0);
+    H.engineLoaded = false; // 闲置时 Worker 被卸掉了
+    L.liveSpkToggle(true); await flush();
+    expect(H.holds).toBe(1); expect(H.loads).toBe(loads + 1);
+    use("s2"); expect(H.holds).toBe(0); // 换会话也释放
+    H.engineLoaded = true;
   });
 });
 
