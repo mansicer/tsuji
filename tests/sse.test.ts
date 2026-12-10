@@ -36,8 +36,8 @@ describe("readResponseStream", () => {
     }
   });
 
-  it("joins multi-line data fields", async () => {
-    const final = await readResponseStream(streamOf('data: {"type":"response.completed",\ndata: "response":{"ok":1}}\n\n', [5]), () => {});
+  it("ignores keepalive comments and joins multi-line data fields", async () => {
+    const final = await readResponseStream(streamOf(': keepalive\n\ndata: {"type":"response.completed",\ndata: "response":{"ok":1}}\n\n', [5]), () => {});
     expect(final).toEqual({ ok: 1 });
   });
 
@@ -50,11 +50,13 @@ describe("readResponseStream", () => {
   });
 
   it("throws on failed / incomplete / error events and on an early end", async () => {
-    await expect(readResponseStream(streamOf(sse({ type: "response.failed", response: { error: { message: "nope" } } }), []), () => {})).rejects.toThrow("nope");
-    await expect(readResponseStream(streamOf(sse({ type: "response.incomplete", response: {} }), []), () => {})).rejects.toThrow("response.incomplete");
-    await expect(readResponseStream(streamOf(sse({ type: "error", message: "bad" }), []), () => {})).rejects.toThrow("bad");
-    await expect(readResponseStream(streamOf(sse({ type: "error", error: { message: "worse" } }), []), () => {})).rejects.toThrow("worse");
-    await expect(readResponseStream(streamOf(sse({ type: "response.output_text.delta", delta: "x" }), []), () => {})).rejects.toThrow("stream ended early");
+    await expect(readResponseStream(streamOf(sse({ type: "response.failed", response: { error: { message: "nope" } } }), []), () => {})).rejects.toMatchObject({ message: "nope", fatal: true });
+    await expect(readResponseStream(streamOf(sse({ type: "response.incomplete", response: {} }), []), () => {})).rejects.toMatchObject({ message: "response.incomplete", fatal: true });
+    await expect(readResponseStream(streamOf(sse({ type: "error", message: "bad" }), []), () => {})).rejects.toMatchObject({ message: "bad", fatal: true });
+    await expect(readResponseStream(streamOf(sse({ type: "error", error: { message: "worse" } }), []), () => {})).rejects.toMatchObject({ message: "worse", fatal: true });
+    const early = await readResponseStream(streamOf(sse({ type: "response.output_text.delta", delta: "x" }), []), () => {}).catch((e) => e);
+    expect(early.message).toBe("stream ended early");
+    expect(early.fatal).toBeUndefined();
     // 最后一个事件没有结尾的空行,不算收到
     await expect(readResponseStream(streamOf('data: {"type":"response.completed","response":1}\n', []), () => {})).rejects.toThrow("stream ended early");
   });
