@@ -1,9 +1,9 @@
 // Tsuji 服务器:浏览器的所有模型请求(识别、翻译、摘要、说话人判定、模板创建)都经这里转发到上游,
 // 上游地址和 key、模型列表、提示词都在服务器上;另外按用户存「放在服务器上」的模板。接口见 docs/server-api.md
+// createHandler 是纯请求处理(自托管的 http.Server 和 Vercel 函数共用),createApp 再加上 /asr WebSocket 转发
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import type { TLSSocket } from "node:tls";
+import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
@@ -13,13 +13,20 @@ import { translateMessages, toGlossary, TRANSLATE_FORMAT, type TranslateReq, typ
 import { makeRecap } from "../src/shared/recap";
 import { CREATOR_SCHEMA, CREATOR_SYSTEM } from "../src/shared/creator";
 import { LIVE_JUDGE_SCHEMA, liveJudgePrompt, liveJudgeSystem, type JudgeApiGroup, type JudgeApiLine } from "../src/shared/live-judge-prompt";
+import { fileStore, redisFromEnv, redisStore, type RedisCfg, type TemplateStore, type Tpl } from "./store";
+import { COOKIE, readCookie, sameSecret, sessionCookie, sessionKey, signSession, verifySession } from "./auth";
 
 export interface ServerOpts {
-  dataDir: string;
-  textApi: string; textKeyFile?: string;
-  realtimeApi: string; realtimeKeyFile?: string;
+  /** 模板存文件的目录;没有它也没有 redis 时不提供服务器模板 */
+  dataDir?: string; redis?: RedisCfg;
+  /** key 文件优先,其次 textKey / realtimeKey(环境变量) */
+  textApi: string; textKeyFile?: string; textKey?: string;
+  realtimeApi: string; realtimeKeyFile?: string; realtimeKey?: string;
   userHeader: string; defaultUser?: string;
   modelsFile?: string;
+  accessPassword?: string; authSecret?: string;
+  asrMode?: "relay" | "token";
+  creatorResume?: boolean;
 }
 type Role = "asr" | "mt" | "ct";
 interface ModelCfg { models: Record<Role, string[]>; defaults: { asr: string; mt: string; ct: string; mtEffort: string } }
@@ -28,26 +35,53 @@ export const MODELS: ModelCfg = {
   models: { asr: ["gpt-live-transcribe", "gpt-transcribe"], mt: ["gpt-6-luna", "gpt-6.1-sol"], ct: ["gpt-6.1-sol", "gpt-6-luna"] },
   defaults: { asr: "gpt-live-transcribe", mt: "gpt-6-luna", ct: "gpt-6.1-sol", mtEffort: "medium" },
 };
-const MB = 1048576, BODY_MAX = 2 * MB, CREATOR_MAX = 64 * MB, TRANSLATE_TIMEOUT = 30_000;
+const MB = 1048576, BODY_MAX = 2 * MB, CREATOR_MAX = 64 * MB, TRANSLATE_TIMEOUT = 30_000, TOKEN_TTL = 120;
 type Usage = Record<string, unknown>;
 type UsageItem = { model: string; usage: Usage | undefined };
+export type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 
 export function optsFromEnv(env = process.env): ServerOpts {
+  const key = env.OPENAI_API_KEY || undefined;
   return {
-    dataDir: env.DATA_DIR || "./data",
-    textApi: env.TEXT_API || "https://api.openai.com/v1", textKeyFile: env.TEXT_API_KEY_FILE || undefined,
-    realtimeApi: env.REALTIME_API || "https://api.openai.com/v1", realtimeKeyFile: env.REALTIME_API_KEY_FILE || undefined,
+    // Vercel 上文件系统不持久,只用 Redis
+    dataDir: env.VERCEL ? undefined : env.DATA_DIR || "./data", redis: redisFromEnv(env),
+    textApi: env.TEXT_API || "https://api.openai.com/v1", textKeyFile: env.TEXT_API_KEY_FILE || undefined, textKey: env.TEXT_API_KEY || key,
+    realtimeApi: env.REALTIME_API || "https://api.openai.com/v1", realtimeKeyFile: env.REALTIME_API_KEY_FILE || undefined, realtimeKey: env.REALTIME_API_KEY || key,
     userHeader: env.USER_HEADER || "Remote-User", defaultUser: env.DEFAULT_USER || undefined,
     modelsFile: env.MODELS_FILE || undefined,
+    accessPassword: env.ACCESS_PASSWORD || undefined, authSecret: env.AUTH_SECRET || undefined,
+    asrMode: env.ASR_MODE === "token" || env.ASR_MODE === "relay" ? env.ASR_MODE : env.VERCEL ? "token" : "relay",
+    creatorResume: env.CREATOR_RESUME === "1",
   };
 }
 
-/** 带状态码的错误,handler 外层统一转成 { error } */
-class HttpError extends Error { constructor(public status: number, msg: string) { super(msg); } }
+/** 带状态码的错误,handler 外层统一转成 { error, ...extra } */
+class HttpError extends Error { constructor(public status: number, msg: string, public extra?: object) { super(msg); } }
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const send = (res: ServerResponse, status: number, obj: unknown) => { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(JSON.stringify(obj)); };
+const isHttps = (req: IncomingMessage) => !!(req.socket as TLSSocket).encrypted || String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https";
+const wsBase = (api: string) => api.replace(/\/$/, "").replace(/^http/, "ws");
 
-export function createApp(o: ServerOpts): Server {
-  // key 每次请求时读(换 key 不用重启),不打日志
-  const readKey = async (f?: string) => (f ? (await readFile(f, "utf8")).trim() : "");
+/** Vercel 改写后 req.url 可能是原地址(/api/config?x)或改写后的(/api?__path=config&x),都还原成 /config?x */
+export function stripApiPrefix(raw: string): string {
+  const u = new URL(raw || "/", "http://x"), sub = u.searchParams.get("__path");
+  u.searchParams.delete("__path");
+  const path = sub !== null ? "/" + sub.split("/").filter(Boolean).map(encodeURIComponent).join("/") : u.pathname.replace(/^\/api(?=\/|$)/, "") || "/";
+  return path + u.search;
+}
+
+export function createHandler(o: ServerOpts): Handler {
+  const handle = core(o).handle;
+  return (req, res) => handle(req, res);
+}
+
+function core(o: ServerOpts) {
+  // key 每次请求时读(换 key 不用重启),不打日志;key 文件优先于环境变量
+  const readKey = async (f: string | undefined, env: string | undefined) => (f ? (await readFile(f, "utf8")).trim() : "") || env || "";
+  const textKey = () => readKey(o.textKeyFile, o.textKey), realtimeKey = () => readKey(o.realtimeKeyFile, o.realtimeKey);
+  const asrMode = o.asrMode || "relay";
+  const store: TemplateStore | null = o.redis ? redisStore(o.redis) : o.dataDir ? fileStore(o.dataDir) : null;
+  const skey = o.accessPassword ? sessionKey(o.accessPassword, o.authSecret) : "";
   async function models(): Promise<ModelCfg> {
     if (!o.modelsFile) return MODELS;
     const j = JSON.parse(await readFile(o.modelsFile, "utf8"));
@@ -57,16 +91,17 @@ export function createApp(o: ServerOpts): Server {
     if (typeof m !== "string" || !(await models()).models[role].includes(m)) throw new HttpError(400, `model not allowed: ${String(m)}`);
     return m;
   }
+  /** 用户:USER_HEADER → 会话 cookie → DEFAULT_USER */
   function userOf(req: IncomingMessage): string | null {
     const h = req.headers[o.userHeader.toLowerCase()];
     const u = (Array.isArray(h) ? h[0] : h)?.trim();
-    return u || o.defaultUser || null;
+    return u || (skey ? verifySession(skey, readCookie(req.headers.cookie, COOKIE)) : null) || o.defaultUser || null;
   }
+  const unauth = () => new HttpError(401, "not logged in", o.accessPassword ? { login: true } : undefined);
 
   // ---------- 上游 ----------
-  async function upstream(path: string, body: unknown, extra: Record<string, string> = {}, signal?: AbortSignal): Promise<Response> {
-    const key = await readKey(o.textKeyFile);
-    const res = await fetch(o.textApi.replace(/\/$/, "") + path, {
+  async function post(base: string, key: string, path: string, body: unknown, extra: Record<string, string> = {}, signal?: AbortSignal): Promise<Response> {
+    const res = await fetch(base.replace(/\/$/, "") + path, {
       method: "POST", signal, body: JSON.stringify(body),
       headers: { "Content-Type": "application/json", ...(key ? { Authorization: "Bearer " + key } : {}), ...extra },
     });
@@ -78,6 +113,7 @@ export function createApp(o: ServerOpts): Server {
     }
     return res;
   }
+  const upstream = async (path: string, body: unknown, extra: Record<string, string> = {}, signal?: AbortSignal) => post(o.textApi, await textKey(), path, body, extra, signal);
   /** Chat Completions 一次调用,返回 message.content 和 usage */
   async function chat(body: Record<string, unknown>, signal?: AbortSignal): Promise<{ content: string; usage: Usage | undefined }> {
     const d = await (await upstream("/chat/completions", body, {}, signal)).json();
@@ -85,29 +121,17 @@ export function createApp(o: ServerOpts): Server {
   }
   const jsonFormat = (name: string, schema: object) => ({ type: "json_schema", json_schema: { name, strict: true, schema } });
 
-  // ---------- 模板存储:DATA_DIR/users/<sha256(user) 前 16 位>/templates.json,写临时文件再改名 ----------
-  const tplFile = (user: string) => join(o.dataDir, "users", createHash("sha256").update(user).digest("hex").slice(0, 16), "templates.json");
-  async function loadTpls(user: string): Promise<Record<string, unknown>[]> {
-    try { const j = JSON.parse(await readFile(tplFile(user), "utf8")); return Array.isArray(j.templates) ? j.templates : []; }
-    catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
-  }
-  // 同一用户的写入排队,免得两个并发请求互相覆盖
-  const queues = new Map<string, Promise<unknown>>();
-  function editTpls<T>(user: string, fn: (list: Record<string, unknown>[]) => T): Promise<T> {
-    const run = (queues.get(user) || Promise.resolve()).catch(() => {}).then(async () => {
-      const list = await loadTpls(user), out = fn(list), f = tplFile(user);
-      await mkdir(join(f, ".."), { recursive: true });
-      const tmp = `${f}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-      await writeFile(tmp, JSON.stringify({ templates: list }));
-      await rename(tmp, f);
-      return out;
-    });
-    queues.set(user, run);
-    return run;
-  }
-
   // ---------- HTTP ----------
-  function readBody(req: IncomingMessage, limit: number): Promise<any> {
+  /** Vercel 可能已经把 body 读完并解析成 req.body,有就直接用;否则自己读流 */
+  async function readBody(req: IncomingMessage, limit: number): Promise<any> {
+    let pre: unknown;
+    try { pre = (req as IncomingMessage & { body?: unknown }).body; } catch { throw new HttpError(400, "invalid JSON"); }
+    if (pre !== undefined && pre !== null) {
+      if (typeof pre !== "string" && !Buffer.isBuffer(pre)) return pre;
+      if (pre.length > limit) throw new HttpError(413, "body too large");
+      try { return pre.length ? JSON.parse(pre.toString("utf8")) : {}; } catch { throw new HttpError(400, "invalid JSON"); }
+    }
+    if (req.readableEnded) return {};
     return new Promise((ok, bad) => {
       const chunks: Buffer[] = []; let n = 0;
       req.on("data", (c: Buffer) => { n += c.length; if (n > limit) { bad(new HttpError(413, "body too large")); req.destroy(); } else chunks.push(c); });
@@ -115,37 +139,69 @@ export function createApp(o: ServerOpts): Server {
       req.on("error", bad);
     });
   }
-  const send = (res: ServerResponse, status: number, obj: unknown) => { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(JSON.stringify(obj)); };
   /** 客户端断开时中止上游请求 */
   const abortOnClose = (res: ServerResponse) => { const c = new AbortController(); res.on("close", () => { if (!res.writableFinished) c.abort(); }); return c; };
+  const noStore = (status: number) => new HttpError(status, "server templates are disabled on this deployment (set KV_REST_API_URL and KV_REST_API_TOKEN)");
 
-  async function handle(req: IncomingMessage, res: ServerResponse) {
+  async function route(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url || "/", "http://x"), p = url.pathname, m = req.method || "GET";
+
+    // ---------- 登录(ACCESS_PASSWORD) ----------
+    if (p === "/login" && m === "POST") {
+      if (!o.accessPassword) throw new HttpError(404, "password login is not enabled");
+      const b = await readBody(req, BODY_MAX);
+      if (typeof b.password !== "string" || !sameSecret(b.password, o.accessPassword)) { await sleep(500); throw new HttpError(401, "wrong password", { login: true }); }
+      const name = (typeof b.name === "string" ? b.name.trim() : "").slice(0, 40) || "default";
+      res.setHeader("Set-Cookie", sessionCookie(signSession(skey, name), isHttps(req)));
+      return send(res, 200, { user: name });
+    }
+    if (p === "/logout" && m === "POST") { res.setHeader("Set-Cookie", sessionCookie("", isHttps(req), 0)); return send(res, 200, { ok: true }); }
+
     const user = userOf(req);
-    if (!user) throw new HttpError(401, "not logged in");
+    if (!user) throw unauth();
 
-    if (p === "/config" && m === "GET") { const c = await models(); return send(res, 200, { user, models: c.models, defaults: c.defaults }); }
+    if (p === "/config" && m === "GET") {
+      const c = await models();
+      return send(res, 200, { user, models: c.models, defaults: c.defaults, asrMode, serverTemplates: !!store, login: !!o.accessPassword, creatorResume: !!o.creatorResume });
+    }
 
-    if (p === "/templates" && m === "GET") return send(res, 200, { templates: await loadTpls(user) });
+    if (p === "/templates" && m === "GET") {
+      if (!store) throw noStore(404);
+      return send(res, 200, { templates: await store.list(user) });
+    }
     const tm = p.match(/^\/templates\/([^/]+)$/);
-    if (tm) {
+    if (tm && (m === "PUT" || m === "DELETE")) {
+      if (!store) throw noStore(409);
       const id = decodeURIComponent(tm[1]);
       if (!id || id.length > 200) throw new HttpError(400, "bad id");
       if (m === "PUT") {
         const b = await readBody(req, BODY_MAX);
         if (!b || typeof b !== "object" || Array.isArray(b)) throw new HttpError(400, "template must be an object");
-        const tp = { ...b, id, scope: "server", updatedAt: typeof b.updatedAt === "number" ? b.updatedAt : Date.now() };
-        await editTpls(user, (list) => { const i = list.findIndex((x) => x.id === id); if (i >= 0) list[i] = tp; else list.push(tp); });
+        const tp: Tpl = { ...b, id, scope: "server", updatedAt: typeof b.updatedAt === "number" ? b.updatedAt : Date.now() };
+        await store.put(user, tp);
         return send(res, 200, { template: tp });
       }
-      if (m === "DELETE") {
-        await editTpls(user, (list) => { const i = list.findIndex((x) => x.id === id); if (i >= 0) list.splice(i, 1); });
-        return send(res, 200, { ok: true });
-      }
+      await store.del(user, id);
+      return send(res, 200, { ok: true });
     }
 
     if (m !== "POST") throw new HttpError(404, "not found");
 
+    // ---------- 识别(token 模式):发短期 client secret,浏览器自己连 Realtime ----------
+    if (p === "/asr/token") {
+      if (asrMode !== "token") throw new HttpError(404, "not found");
+      const b = await readBody(req, BODY_MAX), model = await checkModel("asr", b.model);
+      const s = b.session && typeof b.session === "object" ? b.session : {};
+      // 只取转写会话认的字段,识别模型强制用白名单里的
+      const session = {
+        type: "transcription",
+        audio: { ...s.audio, input: { ...s.audio?.input, transcription: { ...s.audio?.input?.transcription, model } } },
+        ...(Array.isArray(s.include) ? { include: s.include } : {}),
+      };
+      const d = await (await post(o.realtimeApi, await realtimeKey(), "/realtime/client_secrets", { expires_after: { anchor: "created_at", seconds: TOKEN_TTL }, session })).json();
+      if (typeof d.value !== "string") throw new HttpError(502, "upstream returned no client secret");
+      return send(res, 200, { value: d.value, expires_at: d.expires_at, url: wsBase(o.realtimeApi) + "/realtime?intent=transcription" });
+    }
     if (p === "/translate") {
       const b = await readBody(req, BODY_MAX), model = await checkModel("mt", b.model);
       const ctl = abortOnClose(res), timer = setTimeout(() => ctl.abort(new HttpError(504, "upstream timeout")), TRANSLATE_TIMEOUT);
@@ -196,10 +252,12 @@ export function createApp(o: ServerOpts): Server {
     }
 
     if (p === "/creator") {
-      const b = await readBody(req, CREATOR_MAX), job = req.headers["x-relay-job"];
+      // X-Relay-Job 只有上游是能续传的中转(CREATOR_RESUME=1)时才转发
+      const b = await readBody(req, CREATOR_MAX), job = o.creatorResume ? req.headers["x-relay-job"] : undefined;
       const extra: Record<string, string> = typeof job === "string" && job ? { "X-Relay-Job": job } : {};
       let body: unknown;
       if (b.resume) {
+        if (!o.creatorResume) throw new HttpError(400, "resume is not available on this deployment");
         if (!extra["X-Relay-Job"]) throw new HttpError(400, "resume needs X-Relay-Job");
         body = { relay_resume: true };
       } else {
@@ -232,31 +290,38 @@ export function createApp(o: ServerOpts): Server {
     throw new HttpError(404, "not found");
   }
 
-  const server = createServer((req, res) => {
-    handle(req, res).catch((e) => {
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    try { await route(req, res); }
+    catch (e) {
       const st = e instanceof HttpError ? e.status : 502;
       if (!(e instanceof HttpError)) console.error(req.method, req.url, (e as Error).message);
       if (res.headersSent) { res.destroy(); return; }
-      send(res, st, { error: (e as Error).message || "error" });
-    });
-  });
+      send(res, st, { error: (e as Error).message || "error", ...(e instanceof HttpError ? e.extra : undefined) });
+    }
+  }
+  return { handle, userOf, models, realtimeKey, asrMode };
+}
 
-  // ---------- /asr:WebSocket 转发到 Realtime,session.update 里的识别模型改成查询参数里的 ----------
+export function createApp(o: ServerOpts): Server {
+  const { handle, userOf, models, realtimeKey, asrMode } = core(o);
+  const server = createServer((req, res) => void handle(req, res));
+
+  // ---------- /asr(relay 模式):WebSocket 转发到 Realtime,session.update 里的识别模型改成查询参数里的 ----------
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * MB });
   const reject = (sock: Duplex, status: number, msg: string) => { sock.end(`HTTP/1.1 ${status} ${msg}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(msg)}\r\n\r\n${msg}`); };
   server.on("upgrade", (req, sock, head) => {
     void (async () => {
       const url = new URL(req.url || "/", "http://x");
-      if (url.pathname !== "/asr") return reject(sock, 404, "Not Found");
+      if (url.pathname !== "/asr" || asrMode !== "relay") return reject(sock, 404, "Not Found");
       if (!userOf(req)) return reject(sock, 401, "Unauthorized");
       const model = url.searchParams.get("model");
       if (!model || !(await models()).models.asr.includes(model)) return reject(sock, 400, "Bad Request");
-      const key = await readKey(o.realtimeKeyFile);
+      const key = await realtimeKey();
       wss.handleUpgrade(req, sock, head, (client) => relay(client, model, key));
     })().catch((e) => { console.error("asr upgrade:", (e as Error).message); reject(sock, 500, "Internal Server Error"); });
   });
   function relay(client: WebSocket, model: string, key: string) {
-    const up = new WebSocket(o.realtimeApi.replace(/\/$/, "").replace(/^http/, "ws") + "/realtime?intent=transcription", { headers: key ? { Authorization: "Bearer " + key } : {} });
+    const up = new WebSocket(wsBase(o.realtimeApi) + "/realtime?intent=transcription", { headers: key ? { Authorization: "Bearer " + key } : {} });
     const buf: [RawData, boolean][] = [];
     const closeCode = (c: number) => (c >= 1000 && c <= 4999 && c !== 1004 && c !== 1005 && c !== 1006 && c !== 1015 ? c : 1011);
     const force = (data: RawData, bin: boolean): [RawData | string, boolean] => {

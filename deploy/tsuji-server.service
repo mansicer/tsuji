@@ -1,0 +1,20 @@
+# 自托管的 Tsuji 服务器(systemd 示例):复制到 /etc/systemd/system/ 后按需改路径和地址,
+# 再 systemctl enable --now tsuji-server。环境变量见 docs/server-api.md
+[Unit]
+Description=Tsuji server
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/node /opt/tsuji/tsuji-server.mjs
+Environment=HOST=127.0.0.1 PORT=8787 DATA_DIR=/var/lib/tsuji
+StateDirectory=tsuji
+# 前面的登录反代把用户名放进这个头
+Environment=USER_HEADER=Remote-User
+# 文字模型走能续传的中转(例如 codex-relay)时设 CREATOR_RESUME=1;直接连 OpenAI 时去掉 TEXT_API 和 CREATOR_RESUME
+Environment=TEXT_API=http://127.0.0.1:8790/v1 CREATOR_RESUME=1
+# key 放文件里(换 key 不用重启);也可以改用 OPENAI_API_KEY 环境变量
+Environment=REALTIME_API_KEY_FILE=/opt/tsuji/realtime.key
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
