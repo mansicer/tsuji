@@ -122,6 +122,9 @@ let page: Page, errors: string[], ref1: RefSeg[] = [];
 /** 第一段对话里每个声音最后落在哪个组(组号) */
 const voiceGroup: Record<string, number> = {};
 
+// 两组各用自己的页面、互不依赖,分给两个 worker 同时跑(组内仍按顺序);每组都要实时放完一两段对话,串在一起要七分多钟
+test.describe.configure({ mode: "parallel" });
+
 test.describe.serial("live speaker identification", () => {
   test.beforeAll(async ({ browser }: { browser: Browser }) => {
     page = await browser.newPage();
@@ -278,6 +281,21 @@ test.describe.serial("live speaker identification", () => {
     expect((await idbKeys(page)).filter((k) => k.startsWith("lspk:"))).toEqual([]);
     expect(errors).toEqual([]);
   });
+
+});
+
+test.describe.serial("live speaker identification: GPT judge", () => {
+  test.beforeAll(async ({ browser }: { browser: Browser }) => {
+    page = await browser.newPage();
+    page.setDefaultTimeout(30_000);
+    errors = await openApp(page, () => localStorage.setItem("jls.spkConsent", "1"));
+    // 打开说话人识别(新会话沿用这个设置)
+    await page.click("#openSettings");
+    await page.check("#spkOn");
+    await page.click("#closeSettings");
+    await expect(page.locator("body")).not.toHaveClass(/nospk/);
+  });
+  test.afterAll(async () => { await page.close(); });
 
   test("with an empty library, the GPT judge names the groups while listening", async () => {
     test.setTimeout(300_000);

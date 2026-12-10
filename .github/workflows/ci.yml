@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# 同一个分支 / PR 有新推送时取消还在跑的旧运行(main 上每次都跑完)
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   ci:
     runs-on: ubuntu-latest
@@ -23,10 +28,32 @@ jobs:
       - run: npm test
       # fetch-model + tsc --noEmit + vite build
       - run: npm run build
-      # 端到端测试跑在上一步的 dist/ 上
-      - run: npx playwright install --with-deps chromium
-      # 端到端测试用 ffmpeg 的 flite 合成多人说话的测试音频(Ubuntu 的 ffmpeg 带 libflite)
-      - run: sudo apt-get install -y --no-install-recommends ffmpeg && ffmpeg -hide_banner -filters | grep -q flite
+      # 端到端测试跑在上一步的 dist/ 上。Chromium 按 Playwright 版本缓存,命中时只装系统依赖
+      - id: pw
+        run: echo "v=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - id: pwcache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.v }}
+      - if: steps.pwcache.outputs.cache-hit != 'true'
+        run: npx playwright install chromium
+      # 端到端测试用 ffmpeg 的 flite 合成多人说话的测试音频(Ubuntu 的 ffmpeg 带 libflite)。
+      # ffmpeg 和 Chromium 的系统依赖要下载约 150 MB 的 deb,软件源慢的时候要好几分钟:把下载目录缓存起来,命中时只需解包安装
+      - uses: actions/cache@v6
+        with:
+          path: ~/apt-cache
+          key: apt-${{ runner.os }}-${{ steps.pw.outputs.v }}-v1
+      - run: |
+          mkdir -p ~/apt-cache/partial
+          printf 'Dir::Cache::Archives "%s";\nAPT::Sandbox::User "root";\n' "$HOME/apt-cache" | sudo tee /etc/apt/apt.conf.d/99ci-cache >/dev/null
+          # 软件源偶尔取不到包列表(update 仍然返回成功,随后报找不到包):整段最多试三次
+          for i in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=3 && sudo apt-get install -y -qq --no-install-recommends ffmpeg && npx playwright install-deps chromium && break
+            [ "$i" = 3 ] && exit 1; sleep 10
+          done
+          sudo chown -R "$USER" ~/apt-cache && rm -rf ~/apt-cache/partial ~/apt-cache/lock
+          ffmpeg -hide_banner -filters | grep -q flite
       - run: npm run e2e
       # 失败时上传截图和错误上下文,在 Actions 页面下载查看
       - uses: actions/upload-artifact@v7
