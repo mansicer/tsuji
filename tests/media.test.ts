@@ -81,6 +81,12 @@ describe("fetchProgress", () => {
     expect(pct).toEqual([0.75, 1]);
   });
 
+  it("trims when the guess is larger than the body (single preallocated buffer)", async () => {
+    mockFetch([[1, 2], [3]], { length: false });
+    const buf = await fetchProgress("https://x/a", null, 100);
+    expect([...buf]).toEqual([1, 2, 3]); expect(buf.buffer.byteLength).toBe(3);
+  });
+
   it("works without a progress callback", async () => {
     mockFetch([[9]]);
     expect([...await fetchProgress("https://x/a", null, 1)]).toEqual([9]);

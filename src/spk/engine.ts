@@ -9,9 +9,25 @@ export { SPK_DIM };
 type Vec = ArrayLike<number>;
 interface Backend { kind: "worker" | "main"; embed(x: Float32Array): Promise<Float32Array>; close(): void }
 let backP: Promise<Backend> | null = null, noWorker = false;
+/** 没人用模型后多久卸掉 Worker(ONNX 会话 + wasm 堆 100 MB 以上);停了马上再开不用重新加载 */
+export const IDLE_MS = 60_000;
+let users = 0, inflight = 0, idleTimer: ReturnType<typeof setTimeout> | undefined;
+function idleCheck() {
+  clearTimeout(idleTimer); idleTimer = undefined;
+  if (users || inflight || !backP) return;
+  idleTimer = setTimeout(() => { idleTimer = undefined; if (!users && !inflight) dropEngine(); }, IDLE_MS);
+}
+/** 要用模型时(收音中开着说话人识别、文件会话分析声纹)先占住:占着或有声纹在算就不卸载;返回释放函数,重复调用无害 */
+export function holdEngine(): () => void {
+  users++; clearTimeout(idleTimer); idleTimer = undefined; let held = true;
+  return () => { if (!held) return; held = false; users--; idleCheck(); };
+}
+/** 模型是否已加载或正在加载(闲置卸掉后为 false,调用方要重新显示加载进度) */
+export const engineLoaded = (): boolean => backP != null;
+function dropEngine() { const b = backP; backP = null; if (b) b.then((x) => x.close(), () => {}); }
 
-// Worker 里跑模型;模型字节由主线程下载(进度条在主线程)后复制过去,失败时还能留给主线程用
-async function workerBackend(buf: Uint8Array): Promise<Backend> {
+// Worker 里跑模型;模型字节由主线程下载(进度条在主线程)后转移(不复制)过去,主线程不留副本
+async function workerBackend(buf: Uint8Array<ArrayBuffer>): Promise<Backend> {
   const w = new Worker(new URL("./engine.worker.ts", import.meta.url), { type: "module" });
   const pend = new Map<number, { res: (v: Float32Array) => void; rej: (e: Error) => void }>();
   let seq = 0, dead: Error | null = null;
@@ -21,7 +37,7 @@ async function workerBackend(buf: Uint8Array): Promise<Backend> {
   w.onmessageerror = () => fail(new Error("speaker worker message error"));
   const call = (m: WorkerReq) => new Promise<Float32Array>((res, rej) => {
     if (dead) return rej(dead);
-    const id = ++seq; pend.set(id, { res, rej }); w.postMessage({ ...m, id });
+    const id = ++seq; pend.set(id, { res, rej }); w.postMessage({ ...m, id }, m.op === "load" ? [m.buf.buffer] : []);
   });
   try { await call({ op: "load", buf }); } catch (e) { fail(e instanceof Error ? e : new Error(String(e))); throw e; }
   return {
@@ -43,19 +59,20 @@ export function loadModel(onPct?: (p: number) => void): Promise<void> {
     if (!noWorker) {
       try { return await workerBackend(buf); } catch (e) { console.warn("speaker worker unavailable, using main thread", e); noWorker = true; }
     }
-    return mainBackend(buf);
-  })().catch((e) => { backP = null; throw e; })).then(() => {});
+    // 字节已转给失败的 Worker:重新取一次(走浏览器缓存)
+    return mainBackend(buf.byteLength ? buf : await fetchProgress(SPK_MODEL, null, 28281138));
+  })().catch((e) => { backP = null; throw e; })).then(() => idleCheck()); // 没人占着(例如只是测试里加载):照样到时卸掉
 }
 /** 16 kHz 单声道 → 归一化的 192 维声纹。没加载过模型会先加载 */
 export async function embed(pcm16k: Float32Array): Promise<Float32Array> {
-  await loadModel();
-  return (await backP!).embed(pcm16k);
+  inflight++; clearTimeout(idleTimer); idleTimer = undefined;
+  try { await loadModel(); return await (await backP!).embed(pcm16k); } finally { inflight--; idleCheck(); }
 }
 /** 当前在哪儿跑模型(没加载时为 null) */
 export async function engineKind(): Promise<"worker" | "main" | null> { return backP ? (await backP).kind : null; }
 /** 测试 / 测速用:卸掉模型;main = true 时下次加载强制在主线程 */
 export async function resetEngine(main = false): Promise<void> {
-  const b = backP; backP = null; noWorker = main;
+  const b = backP; backP = null; noWorker = main; clearTimeout(idleTimer); idleTimer = undefined;
   if (b) (await b.catch(() => null))?.close();
 }
 

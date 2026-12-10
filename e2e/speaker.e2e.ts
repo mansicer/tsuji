@@ -147,3 +147,29 @@ test("speaker engine falls back to the main thread when Workers fail", async ({ 
   });
   expect(r.kind).toBe("main"); expect(r.n).toBe(192); expect(r.norm).toBeCloseTo(1, 4);
 });
+
+test("speaker model bytes are transferred to the Worker; a Worker that dies after the transfer falls back by re-fetching", async ({ page }) => {
+  const models: string[] = [];
+  page.on("request", (r) => { if (r.url().endsWith(".onnx")) models.push(r.url()); });
+  await openApp(page);
+  const r = await page.evaluate(async () => {
+    const E = window.__t.spkEngine, x = Float32Array.from({ length: 32000 }, (_, i) => Math.sin(i / 7) * 0.3 + Math.sin(i / 3.1) * 0.2);
+    // 记下发给 Worker 的模型字节:转移后发送方长度为 0
+    const RealW = window.Worker; let sentLen = -1;
+    (window as any).Worker = class extends RealW { postMessage(m: any, tr?: any) { super.postMessage(m, tr); if (m.op === "load") sentLen = m.buf.byteLength; } };
+    await E.loadModel(); const v: Float32Array = await E.embed(x);
+    const worker = { kind: await E.engineKind(), n: v.length, sentLen, loaded: E.engineLoaded() };
+    // Worker 收下字节后就挂掉:主线程手里已没有字节,要重新取一次
+    await E.resetEngine();
+    (window as any).Worker = class extends RealW { postMessage(m: any, tr?: any) {
+      if (m.op !== "load") return super.postMessage(m, tr);
+      structuredClone(m, { transfer: tr }); setTimeout(() => this.dispatchEvent(new ErrorEvent("error", { message: "boom" })));
+    } };
+    await E.loadModel(); const v2: Float32Array = await E.embed(x);
+    (window as any).Worker = RealW;
+    return { worker, main: { kind: await E.engineKind(), n: v2.length, norm: Math.hypot(...v2) } };
+  });
+  expect(r.worker).toEqual({ kind: "worker", n: 192, sentLen: 0, loaded: true });
+  expect(r.main.kind).toBe("main"); expect(r.main.n).toBe(192); expect(r.main.norm).toBeCloseTo(1, 4);
+  expect(models.length).toBe(3); // 第一次加载、Worker 挂掉前、主线程重新取
+});
