@@ -35,7 +35,7 @@ beforeAll(async () => {
   const upBase = `http://127.0.0.1:${(up.address() as AddressInfo).port}/v1`;
   dir = await mkdtemp(join(tmpdir(), "tsuji-srv-"));
   await writeFile(join(dir, "key"), "sk-test\n");
-  app = createApp({ dataDir: join(dir, "data"), textApi: upBase, textKeyFile: join(dir, "key"), realtimeApi: upBase, realtimeKeyFile: join(dir, "key"), userHeader: "Remote-User" });
+  app = createApp({ dataDir: join(dir, "data"), textApi: upBase, textKeyFile: join(dir, "key"), realtimeApi: upBase, realtimeKeyFile: join(dir, "key"), userHeader: "Remote-User", creatorResume: true });
   await new Promise<void>((r) => app.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
 });
