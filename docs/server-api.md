@@ -73,7 +73,7 @@ Optional header `X-Relay-Job: <id>` is forwarded. Resume: body `{ resume: true }
 Response: the upstream SSE stream passed through unchanged (so `readResponseStream` keeps working).
 
 ### `GET /asr?model=<asr model>` (WebSocket)
-Server checks the model, opens `REALTIME_API/realtime?intent=transcription` (ws/wss) with the bearer key and relays frames both ways. In the client's `session.update`, the server forces the transcription model to the one in the query string. Closing either side closes the other.
+Server checks the model, opens `REALTIME_API/realtime?intent=transcription` (ws/wss) with the bearer key and relays frames both ways. In the client's `session.update`, the server forces the transcription model to the one in the query string. Closing either side closes the other. Binary frames from the client are raw PCM16 audio (24 kHz mono, little-endian): the server wraps each one into `{"type":"input_audio_buffer.append","audio":"<base64>"}` before sending it upstream, so the client skips per-frame base64 and JSON. Text frames are relayed as before (older clients keep working). The client sends binary frames only when `/config` says `asrBinary: true`.
 
 ## Deployment modes
 
@@ -102,7 +102,7 @@ Extra environment variables:
 User resolution order: `USER_HEADER` → valid session cookie → `DEFAULT_USER` → 401. Without `ACCESS_PASSWORD`, `USER_HEADER` and `DEFAULT_USER`, every request is 401 (a deployment is never open by accident; the Vercel button makes `ACCESS_PASSWORD` required).
 
 ### Additions to `GET /config`
-`{ ..., asrMode: "relay" | "token", serverTemplates: boolean, login: boolean }` — `login` = this deployment uses password login (so the client can show a logout button). `/config` itself answers 401 `{ error, login: true }` when not logged in and password login is available, so the client knows to show the login form. When no sign-in method is configured at all (no `ACCESS_PASSWORD`, no user header, no `DEFAULT_USER`), every 401 carries `setup: true` instead and the client shows a persistent notice telling the deployer to set `ACCESS_PASSWORD`.
+`{ ..., asrMode: "relay" | "token", serverTemplates: boolean, login: boolean, asrBinary: boolean }` — `login` = this deployment uses password login (so the client can show a logout button); `asrBinary` = the `/asr` relay accepts binary PCM16 frames (only meaningful with `asrMode: "relay"`; missing means send JSON `input_audio_buffer.append` text frames). `/config` itself answers 401 `{ error, login: true }` when not logged in and password login is available, so the client knows to show the login form. When no sign-in method is configured at all (no `ACCESS_PASSWORD`, no user header, no `DEFAULT_USER`), every 401 carries `setup: true` instead and the client shows a persistent notice telling the deployer to set `ACCESS_PASSWORD`.
 
 ### `POST /login` / `POST /logout`
 `/login` body `{ password, name? }`. On success sets cookie `tsuji_session` (HttpOnly, Secure when the request is https, SameSite=Lax, Path=/, 30 days) holding `name` (default `"default"`, trimmed, max 40 chars) + expiry + HMAC; returns `{ user }`. Wrong password → 401 after a ~500 ms delay. Compare in constant time. `/logout` clears the cookie. Server templates are per `name`.

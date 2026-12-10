@@ -11,7 +11,7 @@ import { getUiLang, setUiLang, t, LANGS, TARGETS, srcName, tgtName, CJK } from "
 import { extractPcm, splitTimed, concatAudio } from "./media";
 import { asrPrompt, keywords } from "./prompts";
 import { asrCost, mtCost } from "./cost";
-import { state, cfg, lines, type Line, type Session, type Template, type View } from "./state";
+import { state, cfg, lines, type Line, type Session, type Template, type View, type Gap } from "./state";
 import type { KV } from "./linestore";
 import type { Usage } from "./cost";
 import type { ExtractCallbacks } from "./media";
@@ -287,8 +287,8 @@ function saveLines() {
 function flushLines() { clearTimeout(saveLinesTimer); if (pendingSave) pendingSave(); flushSessions(); liveSpkFlush(); }
 function cancelSave() { clearTimeout(saveLinesTimer); pendingSave = null; }
 function restoreLines() {
-  const saved = state.lineStore.get(sessKey());
-  if (!saved.length) return showEmptyHint();
+  const saved = state.lineStore.get(sessKey()), gaps = (!isFileSess() && state.curSess && state.curSess.gaps) || [];
+  if (!saved.length && !gaps.length) return showEmptyHint();
   for (const s of saved) {
     const line = addLine(s.id, s.raw as string);
     line.src = (s.src ?? s.ja ?? s.raw) as string; line.tgt = s.tgt ?? s.zh ?? ""; line.t = new Date(s.t as number);
@@ -301,7 +301,9 @@ function restoreLines() {
     if (line.done && line.src) history.push(line);
     state.nextId = Math.max(state.nextId, s.id);
   }
-  $("#log").append(el("div", { className: "empty sep", textContent: t("line.sep", { n: saved.length }) })); markRecent();
+  for (const g of gaps) { const next = lines.find((l) => l.id > g.after); $("#log").insertBefore(gapRow(g), next ? next.el : null); } // 放回中断时的位置
+  if (saved.length) $("#log").append(el("div", { className: "empty sep", textContent: t("line.sep", { n: saved.length }) }));
+  markRecent();
   cancelSave(); // 只是恢复显示,不算新的活动,别改会话的最后更新时间
 }
 // 超长的一条(几个人的话被并成一句)按句末标点分行显示,内容不变
@@ -502,6 +504,34 @@ setInterval(() => {
   }
 }, 100);
 let asrGen = 0; // 每次连接 / 停止加一:令牌还没拿到时停止或重连,旧的结果作废
+// 重连退避:1.5 秒起每次翻倍、最多 30 秒(断网时不再每 1.5 秒握手一次);连上并撑过 RETRY_OK 才回到 1.5 秒
+const RETRY_MIN = 1500, RETRY_MAX = 30000, RETRY_OK = 10000;
+let retryDelay = RETRY_MIN, wsOpenAt = 0;
+function reconnectLater() {
+  if (wsOpenAt && performance.now() - wsOpenAt > RETRY_OK) retryDelay = RETRY_MIN;
+  wsOpenAt = 0;
+  setStatus("status.reconnect", "err");
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => { reconnectTimer = undefined; if (state.running) connect(); }, retryDelay);
+  retryDelay = Math.min(retryDelay * 2, RETRY_MAX);
+}
+// 网络恢复:不等退避,马上重连
+window.addEventListener("online", () => {
+  if (!state.running || reconnectTimer === undefined) return;
+  clearTimeout(reconnectTimer); reconnectTimer = undefined; connect();
+});
+// 连接看门狗:发送缓冲积压超过约 3 秒音频并持续 3 秒(半死的连接,只看 readyState 发现不了),丢掉积压、断开重连
+const BACKLOG_CHUNKS = 30, BACKLOG_MS = 3000;
+let backlogSince = 0;
+function checkBacklog(ws: WebSocket, chunkBytes: number): void {
+  if (!(ws.bufferedAmount > chunkBytes * BACKLOG_CHUNKS)) { backlogSince = 0; return; }
+  if (!backlogSince) { backlogSince = performance.now(); return; }
+  if (performance.now() - backlogSince < BACKLOG_MS) return;
+  console.warn("asr backlog", ws.bufferedAmount);
+  backlogSince = 0; state.ws = null; // onclose 看到 state.ws 换了就不再管它
+  try { ws.close(); } catch {}
+  reconnectLater();
+}
 /** 拿不到识别令牌(token 模式):没登录或请求有误就停,网络或服务器暂时出错就过一会儿重试 */
 function asrFail(e: unknown, retry: () => void, giveUp: (msg: string) => void): void {
   console.warn("asr token", e);
@@ -511,20 +541,20 @@ function asrFail(e: unknown, retry: () => void, giveUp: (msg: string) => void): 
 }
 function connect() {
   setStatus("status.connecting", "warn");
-  liveUncommitted = false; wsSending = false; speechSince = 0;
+  liveUncommitted = false; wsSending = false; speechSince = 0; backlogSince = 0; wsOpenAt = 0;
   const gen = ++asrGen;
   api.openAsr(cfg.asrModel, sessionConfig()).then((ws) => {
     if (gen !== asrGen || !state.running) { ws.close(); return; }
     bindWs(ws);
   }, (e) => {
     if (gen !== asrGen || !state.running) return;
-    asrFail(e, () => { setStatus("status.reconnect", "err"); clearTimeout(reconnectTimer); reconnectTimer = setTimeout(() => state.running && connect(), 1500); },
+    asrFail(e, reconnectLater,
       (msg) => { stop(); setStatus("status.paused", "err"); flash(t("flash.asr") + msg); });
   });
 }
 function bindWs(ws: WebSocket) {
   state.ws = ws; // relay:服务器转发到 Realtime;token:直连 OpenAI。密钥都在服务器上
-  ws.onopen = () => { api.updateAsr(ws, sessionConfig()); setStatus("status.listening", "on"); showLat(); };
+  ws.onopen = () => { if (state.ws === ws) wsOpenAt = performance.now(); api.updateAsr(ws, sessionConfig()); setStatus("status.listening", "on"); showLat(); };
   ws.onmessage = (ev) => {
     let m: any; try { m = JSON.parse(ev.data); } catch { return; } // 服务端事件的 JSON,字段随 type 变
     const tm = isStreamingAsr() ? null : liveAudio.event(m); // item 起止时间(音频时钟)
@@ -556,10 +586,8 @@ function bindWs(ws: WebSocket) {
   };
   ws.onclose = (ev) => {
     if (!state.running || state.ws !== ws) return;
-    setStatus("status.reconnect", "err");
     console.warn("ws closed", ev.code, ev.reason);
-    clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(() => state.running && connect(), 1500);
+    reconnectLater();
   };
   ws.onerror = () => {};
 }
@@ -584,7 +612,8 @@ function setSignal(v: number): void {
 let lastSampleAt = 0, wsSending = false; // wsSending:当前连接已经开始送音频(connAt 已记下)
 function onSamples(input: Float32Array): void {
   if (!actx) return; // 停止后 worklet 可能还有一条消息在路上
-  lastSampleAt = performance.now();
+  lastSampleAt = performance.now(); lastSampleWall = Date.now();
+  if (gapFrom && !micProblem()) endGap(); // 静音的音轨也可能送全零的帧:音轨恢复了才算接上
   let x = rs!.resample(input);
   x = applyGain(x);
   let rms = 0; for (let i = 0; i < x.length; i++) rms += x[i] * x[i];
@@ -593,7 +622,7 @@ function onSamples(input: Float32Array): void {
     const open = !!state.ws && state.ws.readyState === 1;
     if (open && !wsSending) { wsSending = true; liveAudio.begin(); } // 服务端的 audio_*_ms 从这一块算起
     liveAudio.push(pcm); // 不管连没连上都进缓冲,时钟不断
-    if (open) { state.ws!.send(JSON.stringify({ type: "input_audio_buffer.append", audio: toBase64(pcm) })); addAsrCost(CHUNK / 24000); }
+    if (open) { const ws = state.ws!; checkBacklog(ws, api.sendAudio(ws, pcm)); addAsrCost(CHUNK / 24000); }
   }
 }
 async function startMic() {
@@ -618,17 +647,53 @@ async function startMic() {
   tap.port.onmessage = (e) => onSamples(e.data);
   const mute = actx!.createGain(); mute.gain.value = 0;
   src.connect(tap); tap.connect(mute); mute.connect(actx!.destination);
+  watchCapture(stream, actx!);
+}
+// ---------- 收音中断 ----------
+// iOS 页面隐藏时 WebKit 会把麦克风静音(WebKit bug 198307 / 226620),回到前台几秒后才 unmute 或干脆一直没声;
+// 音频上下文会变成 suspended / interrupted;Android 上音轨可能直接结束。中断时记下起点,出声后在字幕里插一行「已中断 起–止」,
+// 恢复由下面的麦克风看门狗做(回到前台给 MIC_GRACE 毫秒等系统自己 unmute,不行就重开麦克风)
+const MIC_GRACE = 5000, GAP_MIN = 1500;
+let gapFrom = 0, lastSampleWall = 0, visibleAt = 0;
+function markGap(): void { if (state.running && !gapFrom) gapFrom = lastSampleWall || Date.now(); }
+function watchCapture(ms: MediaStream, ctx: AudioContext): void {
+  const tr = ms.getAudioTracks()[0], cur = () => state.running && stream === ms;
+  if (tr) {
+    tr.addEventListener("mute", () => { if (cur()) markGap(); });
+    // Android:音轨结束就不会再回来,在前台时马上重开
+    tr.addEventListener("ended", () => { if (!cur()) return; markGap(); if (document.visibilityState === "visible") restartMic(); });
+  }
+  ctx.addEventListener("statechange", () => {
+    if (!state.running || actx !== ctx || ctx.state === "running") return;
+    markGap();
+    if (document.visibilityState === "visible") ctx.resume().catch(() => {});
+  });
+}
+const hms = (ms: number) => new Date(ms).toTimeString().slice(0, 8);
+function gapRow(g: Gap): HTMLElement { return el("div", { className: "empty sep gap", textContent: t("live.gap", { from: hms(g.t0), to: hms(g.t1) }) }); }
+/** 音频又流进来了:够长的中断记进会话(after = 中断前最后一行的 id,恢复时按它放回原位),插一行提示 */
+function endGap(): void {
+  const t0 = gapFrom, ss = state.curSess; gapFrom = 0;
+  if (!ss || Date.now() - t0 < GAP_MIN) return;
+  const g: Gap = { t0, t1: Date.now(), after: state.nextId };
+  (ss.gaps ||= []).push(g); saveSessions();
+  const h = $("#emptyHint"); if (h) h.remove();
+  $("#log").append(gapRow(g)); scrollEnd();
 }
 async function keepAwake() {
   try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
 }
-document.addEventListener("visibilitychange", () => { if (state.running && document.visibilityState === "visible") { keepAwake(); actx && actx.resume(); } });
+document.addEventListener("visibilitychange", () => {
+  if (!state.running) return;
+  if (document.visibilityState !== "visible") { if (micProblem()) markGap(); return; }
+  visibleAt = performance.now(); keepAwake(); if (actx) actx.resume().catch(() => {});
+});
 
 async function start() {
   applySettings();
   if (!window.isSecureContext || !navigator.mediaDevices) { setStatus("status.https", "err"); flash(t("flash.https")); return; }
   try { await startMic(); } catch (e) { setStatus("status.noMic", "err"); flash(t("flash.mic") + (e as Error).message); return; }
-  state.running = true; micBroken = false; lastSampleAt = performance.now();
+  state.running = true; micBroken = false; lastSampleAt = performance.now(); retryDelay = RETRY_MIN; gapFrom = 0;
   $("#go").textContent = t("live.stop"); $("#go").classList.add("stop");
   keepAwake();
   connect();
@@ -639,7 +704,7 @@ async function start() {
 function stop() {
   state.running = false;
   speechSince = 0;
-  clearTimeout(reconnectTimer); asrGen++;
+  clearTimeout(reconnectTimer); reconnectTimer = undefined; asrGen++;
   if (liveBuf) liveFlush();
   stopLiveJudge();
   liveSpkStop(); // 先把还在排队的句子的音频切出来
@@ -674,11 +739,15 @@ function micProblem() {
   return "";
 }
 setInterval(() => {
-  if (!state.running || micRestarting || document.visibilityState !== "visible") return;
+  if (!state.running || micRestarting) return;
   const why = micProblem();
+  if (why) markGap(); // 后台也记:iOS 隐藏时没有采样,起点是最后一块音频的时间
+  if (document.visibilityState !== "visible") return;
   if (!why) { if (micBroken) { micBroken = false; setStatus("status.listening", "on"); } return; }
   micBroken = true;
   setStatus(why, "err", t("status.tapFix"));
+  // 刚回到前台:先等系统自己恢复(unmute、上下文 resume),音轨结束了就不用等
+  if (why !== "mic.ended" && performance.now() - visibleAt < MIC_GRACE) return;
   if (performance.now() - lastRestartAt > 4000) restartMic();
 }, 1000);
 async function restartMic() {
@@ -692,9 +761,12 @@ async function restartMic() {
     await startMic();
     lastSampleAt = performance.now();
     recBegin(stream);
+    // 识别连接还开着就接着用;断了(或正在退避)就马上重连
+    if (state.running && (!state.ws || state.ws.readyState > 1)) { clearTimeout(reconnectTimer); reconnectTimer = undefined; connect(); }
   } catch (e) {
     console.error(e);
     setStatus("status.micCant", "err");
+    if ((e as Error).name === "NotAllowedError") flash(t("flash.mic") + (e as Error).message);
   } finally { micRestarting = false; }
 }
 
@@ -1101,7 +1173,7 @@ $("#clearAll").onclick = (e: MouseEvent) => {
   const b = e.target as HTMLElement;
   if (!clearArmed) { clearArmed = true; b.textContent = t("rec.clearSure"); setTimeout(() => { clearArmed = false; b.textContent = t("rec.clear"); }, 3000); return; }
   lines.length = 0; history.length = 0; $("#log").replaceChildren(); clearArmed = false; b.textContent = t("rec.clear"); setMemo([]);
-  cancelSave(); bumpGen(sessKey()); state.lineStore.set(sessKey(), null); if (state.curSess) { state.curSess.count = 0; saveSessions(); } showEmptyHint();
+  cancelSave(); bumpGen(sessKey()); state.lineStore.set(sessKey(), null); if (state.curSess) { state.curSess.count = 0; delete state.curSess.gaps; saveSessions(); } showEmptyHint();
   liveSpkClear();
 };
 // 摘要:服务器分段、合并(超长时按行切成几段先写笔记),进度经 SSE 推回来

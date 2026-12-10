@@ -156,6 +156,55 @@ describe("LiveAudio connection mapping", () => {
   });
 });
 
+describe("LiveAudio across a capture gap (iOS background mute, mic restart)", () => {
+  // 中断期间没有块进来(墙钟走了,采样数没走);服务端也只收到这些采样
+  it("keeps server offsets and slices aligned when the connection stays open over the gap", () => {
+    const a = new LiveAudio(60);
+    a.begin();
+    for (let i = 0; i < 10; i++) a.push(chunk(0, 1)); // 中断前 1 秒,值 1
+    const gapAt = a.now();
+    for (let i = 0; i < 10; i++) a.push(chunk(0, 2)); // 重开麦克风后的 1 秒,值 2
+    expect(gapAt).toBe(1000);
+    expect(a.now()).toBe(2000);
+    // 服务端的 1100–1800 ms 就是中断后收到的第 1100–1800 ms 采样
+    a.event({ type: "input_audio_buffer.speech_started", item_id: "g1", audio_start_ms: 1100 });
+    a.event({ type: "input_audio_buffer.speech_stopped", item_id: "g1", audio_end_ms: 1800 });
+    const [s, e] = a.event({ type: "conversation.item.input_audio_transcription.completed", item_id: "g1" })!;
+    expect([s, e]).toEqual([1100, 1800]);
+    expect(new Set(a.pcm(s, e))).toEqual(new Set([2]));
+    expect(new Set(a.pcm(900, 1000))).toEqual(new Set([1]));
+    // 跨中断的一句:前后两段首尾相接,不夹空白
+    const x = a.pcm(950, 1050)!;
+    expect(x.length).toBe(CH);
+    expect([x[0], x[CH / 2 - 1], x[CH / 2], x[CH - 1]]).toEqual([1, 1, 2, 2]);
+  });
+
+  it("re-aligns through begin() when the connection was re-opened after the gap", () => {
+    const a = new LiveAudio(60);
+    a.begin();
+    for (let i = 0; i < 10; i++) a.push(chunk(0, 1));
+    for (let i = 0; i < 5; i++) a.push(chunk(0, 3)); // 恢复后、新连接还没开:只进缓冲
+    a.begin(); // 新连接送出的第一块从这里算
+    expect(a.connAt).toBe(1500);
+    for (let i = 0; i < 10; i++) a.push(chunk(0, 4));
+    a.event({ type: "input_audio_buffer.speech_started", item_id: "g2", audio_start_ms: 0 });
+    a.event({ type: "input_audio_buffer.speech_stopped", item_id: "g2", audio_end_ms: 1000 });
+    const [s, e] = a.event({ type: "conversation.item.input_audio_transcription.completed", item_id: "g2" })!;
+    expect([s, e]).toEqual([1500, 2500]);
+    expect(new Set(a.pcm(s, e))).toEqual(new Set([4]));
+  });
+
+  it("counts silent frames from a muted track on both sides (Chrome keeps delivering zeros)", () => {
+    const a = new LiveAudio(60);
+    a.begin();
+    for (let i = 0; i < 5; i++) a.push(chunk(0, 1));
+    for (let i = 0; i < 20; i++) a.push(chunk()); // 静音的音轨:全零,照样发给服务端
+    for (let i = 0; i < 5; i++) a.push(chunk(0, 5));
+    expect(a.map(2500)).toBe(2500);
+    expect(new Set(a.pcm(a.map(2500), a.map(3000)))).toEqual(new Set([5]));
+  });
+});
+
 describe("LiveAudio.guess (streaming models)", () => {
   /** 按 100 ms 一块推:1 有声,0 安静 */
   const feed = (a: LiveAudio, plan: number[]) => { for (const p of plan) a.push(chunk(p ? 8000 : 30)); };

@@ -168,7 +168,7 @@ function core(o: ServerOpts) {
 
     if (p === "/config" && m === "GET") {
       const c = await models();
-      return send(res, 200, { user, models: c.models, defaults: c.defaults, asrMode, serverTemplates: !!store, login: !!o.accessPassword, creatorResume: !!o.creatorResume });
+      return send(res, 200, { user, models: c.models, defaults: c.defaults, asrMode, serverTemplates: !!store, login: !!o.accessPassword, creatorResume: !!o.creatorResume, asrBinary: true });
     }
 
     if (p === "/templates" && m === "GET") {
@@ -338,7 +338,8 @@ export function createApp(o: ServerOpts): Server {
     const buf: [RawData, boolean][] = [];
     const closeCode = (c: number) => (c >= 1000 && c <= 4999 && c !== 1004 && c !== 1005 && c !== 1006 && c !== 1015 ? c : 1011);
     const force = (data: RawData, bin: boolean): [RawData | string, boolean] => {
-      if (bin) return [data, bin];
+      // 二进制帧是 PCM16 音频(asrBinary):客户端省掉逐帧 base64 和 JSON,这里包成 append 再给上游
+      if (bin) return [JSON.stringify({ type: "input_audio_buffer.append", audio: (Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data)).toString("base64") }), false];
       try {
         const msg = JSON.parse(data.toString());
         if (msg && msg.type === "session.update" && msg.session) {
