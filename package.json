@@ -10,10 +10,14 @@
     "test": "vitest run",
     "e2e": "playwright test",
     "build:selfhost": "node scripts/fetch-model.mjs && tsc --noEmit && vite build --mode selfhost",
-    "deploy:selfhost": "bash deploy/selfhost.sh"
+    "deploy:selfhost": "bash deploy/selfhost.sh",
+    "build:server": "vite build -c server/vite.config.ts",
+    "start:server": "node dist-server/tsuji-server.mjs",
+    "dev:server": "vite build -c server/vite.config.ts && DEFAULT_USER=dev node dist-server/tsuji-server.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.64.1",
+    "@types/ws": "^8.18.2",
     "typescript": "^7.0.2",
     "vite": "^8.3.4",
     "vitest": "^5.0.4"
@@ -21,6 +25,7 @@
   "dependencies": {
     "@ffmpeg/core": "0.12.10",
     "@ffmpeg/ffmpeg": "0.12.15",
-    "onnxruntime-web": "1.30.0"
+    "onnxruntime-web": "1.30.0",
+    "ws": "^8.23.2"
   }
 }
