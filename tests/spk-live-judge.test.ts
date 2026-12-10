@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyNames, JUDGE_SCHED as C, type NameSrc, type SchedEvent } from "../src/spk/live-schedule";
-import { liveJudgeCalls, liveJudgePrompt, parseLiveJudge, startLiveJudge, stopLiveJudge, LIVE_JUDGE, type JudgeApiGroup, type JudgeApiLine, type LiveJudgeApi, type LiveJudgeCfg } from "../src/spk/live-judge";
+import { liveJudgeCalls, parseLiveJudge, startLiveJudge, stopLiveJudge, LIVE_JUDGE, type JudgeApiGroup, type JudgeApiLine, type LiveJudgeApi, type LiveJudgeCfg } from "../src/spk/live-judge";
+import { liveJudgePrompt } from "../src/shared/live-judge-prompt";
 
 const T0 = 1_000_000;
 const grp = (id: number, dur: number, name: string | null = null, src: NameSrc | null = null): JudgeApiGroup => ({ id, letter: String.fromCharCode(65 + id), name, src, dur });
@@ -52,7 +53,7 @@ function start(api: LiveJudgeApi, f: ReturnType<typeof fakeFetch>, c = cfg()) {
 }
 const adv = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 // 请求体是结构化的(提示词由服务器拼);按服务器的拼法还原 user 消息来检查
-const user = (b: any): string => liveJudgePrompt({ ctModel: b.model, tpl: b.tpl, glossary: { people: b.people } }, b.groups, b.lines, b.ctx);
+const user = (b: any): string => liveJudgePrompt({ tpl: b.tpl, glossary: { people: b.people } }, b.groups, b.lines, b.ctx);
 
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(T0); });
 afterEach(() => { stopLiveJudge(); vi.useRealTimers(); });

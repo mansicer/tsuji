@@ -1,5 +1,6 @@
 // 界面语言:文案字典、当前界面语言、语言名称
 import { VAD } from "./config";
+import { srcName as sharedSrc, tgtName as sharedTgt, type Lang } from "./shared/langs";
 export const I18N: Record<string, Record<string, string>> = {
   zh: {
     "app": "实时翻译", "hdr.home": "模板", "hdr.sessions": "会话", "hdr.settings": "设置", "tpl.title": "模板", "card.file": "翻译文件", "sess.file": "文件", "sess.live": "实时",
@@ -192,17 +193,8 @@ export const getUiLang = (): string => uiLang;
 export function setUiLang(l: string): void { uiLang = l; }
 export function t(key: string, vars: Record<string, unknown> = {}): string { const s = (I18N[uiLang] && I18N[uiLang][key]) ?? I18N.zh[key] ?? key; return s.replace(/\{(\w+)\}/g, (_, k: string) => String(vars[k] ?? "")); }
 
-// 语言:识别语言(ASR 的 language 参数)和翻译目标语言
-type Lang = "zh" | "en";
-export const LANGS: Record<string, Record<Lang, string> & { asr: string | null }> = {
-  ja: { zh: "日语", en: "Japanese", asr: "ja" }, zh: { zh: "中文", en: "Chinese", asr: "zh" }, en: { zh: "英语", en: "English", asr: "en" },
-  ko: { zh: "韩语", en: "Korean", asr: "ko" }, fr: { zh: "法语", en: "French", asr: "fr" }, de: { zh: "德语", en: "German", asr: "de" },
-  es: { zh: "西班牙语", en: "Spanish", asr: "es" }, auto: { zh: "自动检测", en: "Auto-detect", asr: null },
-};
-export const TARGETS: Record<string, Record<Lang, string>> = {
-  "zh-Hans": { zh: "简体中文", en: "Simplified Chinese" }, "zh-Hant": { zh: "繁體中文", en: "Traditional Chinese" }, en: { zh: "英语", en: "English" },
-  ja: { zh: "日语", en: "Japanese" }, ko: { zh: "韩语", en: "Korean" }, fr: { zh: "法语", en: "French" }, de: { zh: "德语", en: "German" }, es: { zh: "西班牙语", en: "Spanish" },
-};
-export const srcName = (c: string, l: string = uiLang): string => (LANGS[c] || LANGS.auto)[l as Lang];
-export const tgtName = (c: string, l: string = uiLang): string => (TARGETS[c] || TARGETS["zh-Hans"])[l as Lang];
+// 语言表在 shared/langs.ts(和服务器共用);这里的 srcName/tgtName 默认用当前界面语言
+export { LANGS, TARGETS } from "./shared/langs";
+export const srcName = (c: string, l: string = uiLang): string => sharedSrc(c, l as Lang);
+export const tgtName = (c: string, l: string = uiLang): string => sharedTgt(c, l as Lang);
 export const CJK = /[぀-ヿ㐀-鿿가-힯]/;

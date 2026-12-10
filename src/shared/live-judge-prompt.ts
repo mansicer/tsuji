@@ -1,7 +1,8 @@
 // 实时说话人判定的提示词和 schema(纯函数,浏览器和服务器共用;循环状态留在 spk/live-judge.ts)
 import type { GlossEntry } from "../glossary";
+import type { NameSrc } from "../spk/live-schedule";
 
-export type NameSrc = "manual" | "library" | "gpt-evidence" | "gpt-guess";
+export type { NameSrc };
 /** spk/live.ts 的 LiveSpkApi 里判定用到的部分 */
 export interface JudgeApiGroup { id: number; letter: string; name: string | null; src: NameSrc | null; dur: number }
 export interface JudgeApiLine { id: number; text: string; g: number | null; aStart: number }

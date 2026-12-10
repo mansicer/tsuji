@@ -1,6 +1,5 @@
 node_modules/
 dist/
-.vercel/
 .env.local
 public/models/
 .env.selfhost

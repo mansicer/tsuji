@@ -5,10 +5,10 @@ import type { Template } from "../state";
 import type { Usage } from "../cost";
 import { liveJudge } from "../api";
 import { detectCue, nextJudgeDelay, JUDGE_SCHED, type JudgeCall, type NameSrc, type SchedEvent, type UncWin } from "./live-schedule";
+import { locked, type JudgeApiGroup, type JudgeApiLine } from "../shared/live-judge-prompt";
 
-/** spk/live.ts 的 LiveSpkApi 里本模块用到的部分(见 docs/live-speaker.md,结构相同即可) */
-export interface JudgeApiGroup { id: number; letter: string; name: string | null; src: NameSrc | null; dur: number }
-export interface JudgeApiLine { id: number; text: string; g: number | null; aStart: number }
+// 提示词在 shared/live-judge-prompt.ts,由服务器拼;这里只留循环和回复解析
+export type { JudgeApiGroup, JudgeApiLine };
 export interface LiveJudgeApi {
   groups(): JudgeApiGroup[];
   linesSince(at: number): JudgeApiLine[];
@@ -47,25 +47,6 @@ export const LIVE_JUDGE = {
   /** 推理强度:窗口小、调用频繁,用 low(文件判定一次判全部,用 medium) */
   effort: "low",
 };
-
-const SRC_LABEL: Record<NameSrc, string> = { manual: "named by user", library: "voice library match", "gpt-evidence": "from your earlier evidence", "gpt-guess": "your earlier guess" };
-const locked = (g: JudgeApiGroup) => g.src === "manual" || g.src === "library";
-
-/** 组摘要 + 上下文旧句 + 新句 → user 消息(和服务器拼的一样;调试、测试时看请求内容用) */
-export function liveJudgePrompt(c: LiveJudgeCfg, groups: JudgeApiGroup[], lines: JudgeApiLine[], ctx: JudgeApiLine[] = []): string {
-  const people = c.glossary.people.map((p) => "- " + [p.src, p.reading && "reading: " + p.reading, p.tgt && "translation: " + p.tgt, p.notes && "notes: " + p.notes].filter(Boolean).join(" | ")).join("\n");
-  const gs = groups.map((g) => `- ${g.letter}: ${Math.round(g.dur)} s of speech, ` + (g.name ? `name: ${g.name} (${g.src ? SRC_LABEL[g.src] : "?"})` : "unnamed") + (locked(g) ? ", locked" : "")).join("\n");
-  const by = new Map(groups.map((g) => [g.id, g]));
-  const tag = (id: number | null) => { const g = id == null ? null : by.get(id); return !g ? "[?]" : g.name ? `[${g.letter}: ${g.name}]` : `[${g.letter}]`; };
-  return [
-    c.tpl.description && "Background:\n" + c.tpl.description,
-    c.tpl.spkNotes && "Speaker cues:\n" + c.tpl.spkNotes,
-    "Known people:\n" + (people || "(none)"),
-    "Voice groups:\n" + gs,
-    ctx.length && "Earlier lines (context only, already judged):\n" + ctx.map((l) => `${tag(l.g)} ${l.text}`).join("\n"),
-    "New lines:\n" + lines.map((l) => `${tag(l.g)} ${l.text}`).join("\n"),
-  ].filter(Boolean).join("\n\n");
-}
 
 /** GPT 回复 → 提案。有出演者名单时只收名单里的名字(读音/译文也认,换成原文);没有名单时只收 intro/called;锁定的组不提 */
 export function parseLiveJudge(r: unknown, groups: JudgeApiGroup[], people: GlossEntry[]): { id: number; name: string; src: NameSrc }[] {
