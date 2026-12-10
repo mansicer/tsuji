@@ -47,9 +47,11 @@ jobs:
       - run: |
           mkdir -p ~/apt-cache/partial
           printf 'Dir::Cache::Archives "%s";\nAPT::Sandbox::User "root";\n' "$HOME/apt-cache" | sudo tee /etc/apt/apt.conf.d/99ci-cache >/dev/null
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ffmpeg
-          npx playwright install-deps chromium
+          # 软件源偶尔取不到包列表(update 仍然返回成功,随后报找不到包):整段最多试三次
+          for i in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=3 && sudo apt-get install -y -qq --no-install-recommends ffmpeg && npx playwright install-deps chromium && break
+            [ "$i" = 3 ] && exit 1; sleep 10
+          done
           sudo chown -R "$USER" ~/apt-cache && rm -rf ~/apt-cache/partial ~/apt-cache/lock
           ffmpeg -hide_banner -filters | grep -q flite
       - run: npm run e2e
