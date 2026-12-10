@@ -2,7 +2,7 @@
 // 用 live-eval.ts 对照脚本算准确率 / 覆盖率;再手动起名、刷新后还在、存进模板声纹库,
 // 第二个会话(同样三个声音、不同的话)直接由声纹库认出名字,不调用 GPT
 import type { Browser, Page } from "@playwright/test";
-import { test, expect, openApp, idbKeys, deleteSession } from "./fixtures";
+import { test, expect, openApp, reload, idbKeys, deleteSession } from "./fixtures";
 import { ttsConversation, readWav } from "./tts";
 import type { Turn, Spoken } from "./tts";
 import { evaluate, formatReport } from "../src/spk/live-eval";
@@ -206,9 +206,8 @@ test.describe.serial("live speaker identification", () => {
     await check();
     // 导出带名字
     expect(await page.evaluate(() => window.__t.transcriptText())).toContain("Kal: T:" + CONV1[0].text);
-    await page.waitForTimeout(1000); // 防抖保存
-    await page.reload();
-    await page.waitForFunction(() => window.__t);
+    await page.waitForTimeout(1000); // 组的防抖保存
+    await reload(page);
     await page.waitForFunction(() => window.__t.lspk.core.visible().length === 3);
     await check();
     for (const v of ["kal", "slt", "awb"]) await expect(chipOf(page, TL1.find((s) => s.voice === v)!.text)).toHaveText(NAMES[v]);

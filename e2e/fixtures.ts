@@ -106,6 +106,8 @@ export async function openApp(page: Page, before?: () => void) {
 }
 
 export async function reload(page: Page) {
+  // 字幕防抖 5 秒才写;关页面时的 flush 赶不上卸载(IndexedDB 写到一半会被中止),先写完再刷新,和真人隔一会儿再刷新一样
+  await page.evaluate(() => window.__t.flush());
   await page.reload();
   await page.waitForFunction(() => window.__t);
 }
@@ -120,7 +122,7 @@ export async function start(page: Page) {
 export const say = (page: Page, text: string) =>
   page.evaluate((x) => window.__ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: x, transcript: x }), text);
 
-/** 等第 n 个翻译请求返回,再多等一会儿让防抖保存跑完 */
+/** 等第 n 个翻译请求返回,再多等一会儿让页面更新完(字幕的保存防抖 5 秒,要看存储就 reload 或停止) */
 export async function translated(page: Page, n: number) {
   await page.waitForFunction((k) => window.__done >= k, n);
   await page.waitForTimeout(800);
