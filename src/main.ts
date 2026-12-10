@@ -16,7 +16,7 @@ import type { KV } from "./linestore";
 import type { Usage } from "./cost";
 import type { ExtractCallbacks } from "./media";
 import { $, el, flash, flashBtn, download } from "./dom";
-import { initSessions, saveSessions, sget, sset, sessTemplate, newSession, useSession, refreshTemplate, migrateToSessions, fileName, renderSessions } from "./sessions";
+import { initSessions, saveSessions, saveSessionsSoon, flushSessions, sget, sset, sessTemplate, newSession, useSession, refreshTemplate, migrateToSessions, fileName, renderSessions } from "./sessions";
 import { initTranslate, pumpTranslate, loadMemo, setMemo, tplText } from "./translate";
 import { creator, openCreator, renderCreator, initCreator } from "./creator";
 import { liveAudio, lineAudio, PAUSE } from "./live-audio";
@@ -249,10 +249,19 @@ function showEmptyHint() {
   if (lines.length || $("#log").children.length) return;
   $("#log").append(el("div", { className: "empty", id: "emptyHint", textContent: t("live.empty") }));
 }
+// 最新两行加 .recent(更早的变淡,见 style.css)。从末尾往前走,碰到第三行以后第一个不带 .recent 的就停:
+// 更早的行只会丢 .recent(改 className),不会多出来,所以每次只碰末尾几行
+function markRecent(): void {
+  let n = 0;
+  for (let e = $("#log").lastElementChild; e; e = e.previousElementSibling) {
+    if (!e.classList.contains("row")) continue;
+    if (++n <= 2) e.classList.add("recent"); else if (e.classList.contains("recent")) e.classList.remove("recent"); else break;
+  }
+}
 function addLine(id: number, raw: string): Line {
   const h = $("#emptyHint"); if (h) h.remove();
   const e = el("div", { className: "row pending" }, el("div", { className: "tgt", textContent: t("line.translating") }), el("div", { className: "src", textContent: raw }));
-  $("#log").append(e);
+  $("#log").append(e); markRecent();
   const line: Line = { id, raw, src: raw, tgt: "", t: new Date(), el: e, done: false };
   e.onclick = () => { if (isFileSess() && line.ms != null) seekTo(line.ms); };
   lines.push(line);
@@ -260,21 +269,22 @@ function addLine(id: number, raw: string): Line {
   saveLines();
   return line;
 }
-// 字幕存到本地(按会话分开,见 linestore.ts):刷新、误触下拉刷新、iOS 回收标签页之后打开还在
-let saveLinesTimer: ReturnType<typeof setTimeout> | undefined, pendingSave: (() => void) | null = null;
+// 字幕存到本地(按会话分开,见 linestore.ts):刷新、误触下拉刷新、iOS 回收标签页之后打开还在。
+// 每次都整个数组写 IndexedDB,一句要触发 2-3 次,所以防抖 5 秒;停止、切会话、导出、页面隐藏或关闭时 flushLines 立刻写
+let saveLinesTimer: ReturnType<typeof setTimeout> | undefined, pendingSave: (() => void) | null = null, lastWrite: Promise<unknown> = Promise.resolve();
 function saveLines() {
   clearTimeout(saveLinesTimer);
   const ss = state.curSess, key = sessKey(ss), gen = curGen(key);
   pendingSave = () => {
     pendingSave = null;
     if (curGen(key) !== gen) return;
-    state.lineStore.set(key, lines.map((l) => ({ id: l.id, raw: l.raw, src: l.src, tgt: l.tgt, t: l.t.getTime(), done: l.done, ...(l.ms != null ? { s: l.ms, e: l.endMs } : {}), ...(l.aStart != null ? { as: l.aStart, ae: l.aEnd } : {}), ...(l.spk != null ? { k: l.spk, kc: l.spc, ...(l.spkBy ? { kb: l.spkBy } : {}) } : {}), ...(l.lspk ? { lg: l.lspk.g, ln: l.lspk.name, ls: l.lspk.src, lc: l.lspk.conf } : {}) })));
-    if (ss) { ss.count = lines.length; ss.updatedAt = Date.now(); saveSessions(); }
+    lastWrite = state.lineStore.set(key, lines.map((l) => ({ id: l.id, raw: l.raw, src: l.src, tgt: l.tgt, t: l.t.getTime(), done: l.done, ...(l.ms != null ? { s: l.ms, e: l.endMs } : {}), ...(l.aStart != null ? { as: l.aStart, ae: l.aEnd } : {}), ...(l.spk != null ? { k: l.spk, kc: l.spc, ...(l.spkBy ? { kb: l.spkBy } : {}) } : {}), ...(l.lspk ? { lg: l.lspk.g, ln: l.lspk.name, ls: l.lspk.src, lc: l.lspk.conf } : {}) })));
+    if (ss) { ss.count = lines.length; ss.updatedAt = Date.now(); saveSessionsSoon(); }
   };
-  saveLinesTimer = setTimeout(pendingSave, 500);
+  saveLinesTimer = setTimeout(pendingSave, 5000);
 }
 /** 切换会话、关页面前:把还在防抖里的保存立刻写掉(lines 马上要被清空) */
-function flushLines() { clearTimeout(saveLinesTimer); if (pendingSave) pendingSave(); liveSpkFlush(); }
+function flushLines() { clearTimeout(saveLinesTimer); if (pendingSave) pendingSave(); flushSessions(); liveSpkFlush(); }
 function cancelSave() { clearTimeout(saveLinesTimer); pendingSave = null; }
 function restoreLines() {
   const saved = state.lineStore.get(sessKey());
@@ -291,7 +301,7 @@ function restoreLines() {
     if (line.done && line.src) history.push(line);
     state.nextId = Math.max(state.nextId, s.id);
   }
-  $("#log").append(el("div", { className: "empty sep", textContent: t("line.sep", { n: saved.length }) }));
+  $("#log").append(el("div", { className: "empty sep", textContent: t("line.sep", { n: saved.length }) })); markRecent();
   cancelSave(); // 只是恢复显示,不算新的活动,别改会话的最后更新时间
 }
 // 超长的一条(几个人的话被并成一句)按句末标点分行显示,内容不变
@@ -312,21 +322,21 @@ function tryMerge(line: Line): boolean {
   if (line.aEnd != null && clockLines.has(prev)) { prev.aEnd = Math.max(prev.aEnd ?? 0, line.aEnd); lineAudio(prev); }
   prev.el.querySelector(".tgt")!.textContent = breakLong(prev.tgt);
   prev.el.querySelector(".src")!.textContent = breakLong(prev.src);
-  line.el.remove(); lines.splice(i, 1); saveLines(); scrollEnd();
+  line.el.remove(); lines.splice(i, 1); markRecent(); saveLines(); scrollEnd();
   return true;
 }
 function renderLine(line: Line, merge = true): void {
   line.done = true; saveLines();
   if (!line.tgt.trim()) line.tgt = "";
-  if (!line.tgt && line.failed) { line.el.className = "row"; line.el.querySelector(".tgt")!.textContent = t("line.failed"); line.el.querySelector(".src")!.textContent = breakLong(line.src || line.raw); return; }
+  if (!line.tgt && line.failed) { line.el.className = "row"; markRecent(); line.el.querySelector(".tgt")!.textContent = t("line.failed"); line.el.querySelector(".src")!.textContent = breakLong(line.src || line.raw); return; }
   if (!line.tgt) {
     diag.noise++; showLat();
     // 原始识别有实际内容(不只是标点/单个语气词)就别删,灰显原文
-    if (/[\p{L}]{3,}/u.test(line.raw)) { line.src = line.raw; line.el.className = "row pending"; line.el.querySelector(".tgt")!.textContent = t("line.noise"); line.el.querySelector(".src")!.textContent = line.raw; return; }
-    line.el.remove(); return;
+    if (/[\p{L}]{3,}/u.test(line.raw)) { line.src = line.raw; line.el.className = "row pending"; markRecent(); line.el.querySelector(".tgt")!.textContent = t("line.noise"); line.el.querySelector(".src")!.textContent = line.raw; return; }
+    line.el.remove(); markRecent(); return;
   }
   if (merge && tryMerge(line)) return;
-  line.el.className = "row";
+  line.el.className = "row"; markRecent();
   line.el.querySelector(".tgt")!.textContent = breakLong(line.tgt);
   line.el.querySelector(".src")!.textContent = breakLong(line.src);
   scrollEnd();
@@ -421,17 +431,31 @@ const lat = { asr: 0, mt: 0, mtAvg: 0 };
 const mtHist: number[] = [];
 const diag = { asr: 0, noise: 0, err: 0, deltas: 0 }; // 现场排障计数
 function fmtS(ms: number): string { return ms ? t("sec", { s: (ms / 1000).toFixed(1) }) : "—"; }
+// 信息栏每秒刷新:条目节点建一次,之后只改变了的文字和 class;条目增减时才重排
+const ibNodes = new Map<string, { e: HTMLElement; k: HTMLElement; b: HTMLElement }>();
+function setText(e: HTMLElement, v: string): void { if (e.textContent !== v) e.textContent = v; }
+function setTitle(e: HTMLElement, v: string): void { if (e.title !== v) e.title = v; }
+let latShownAt = 0;
+/** 增益和识别费用都要每秒刷新信息栏:共用一个节流 */
+function showLatThrottled(): void { if (performance.now() - latShownAt > 1000) showLat(); }
 function showLat() {
+  latShownAt = performance.now();
   const asr = isStreamingAsr() ? t("lat.stream") : fmtS(lat.asr);
   const gain = state.running && !micBroken ? agc.agcGain.toFixed(agc.agcGain < 10 ? 1 : 0) + "×" : "—";
-  const item = (k: string, v: string | number, cls = "") => el("span", { className: "ib " + cls }, el("span", { className: "k", textContent: t(k) }), el("b", { textContent: String(v) }));
-  $("#ibItems").replaceChildren(...[
+  const item = (k: string, v: string | number, cls = "") => {
+    let n = ibNodes.get(k);
+    if (!n) { const kk = el("span", { className: "k" }), b = el("b"); n = { e: el("span", {}, kk, b), k: kk, b }; ibNodes.set(k, n); }
+    setText(n.k, t(k)); setText(n.b, String(v)); if (n.e.className !== "ib " + cls) n.e.className = "ib " + cls;
+    return n.e;
+  };
+  const box = $("#ibItems"), items = [
     isFileSess() ? null : item("ib.gain", gain), isFileSess() ? null : item("ib.asr", asr), ...spkItems(item), item("ib.mt", fmtS(lat.mt)), item("ib.avg", fmtS(lat.mtAvg)),
     queue.length ? item("ib.queue", queue.length, "warn") : null,
     item("ib.lines", diag.asr), item("ib.noise", diag.noise), item("ib.err", diag.err, diag.err ? "bad" : ""),
     item("ib.cost", "$" + cost.total().toFixed(cost.total() < 1 ? 3 : 2)),
-  ].filter(Boolean));
-  $("#infobar").title = t("ib.deltas", { n: diag.deltas }); $("#signal").title = t("ib.level");
+  ].filter(Boolean) as HTMLElement[];
+  if (items.length !== box.children.length || items.some((e, i) => box.children[i] !== e)) box.replaceChildren(...items);
+  setTitle($("#infobar"), t("ib.deltas", { n: diag.deltas })); setTitle($("#signal"), t("ib.level"));
   showCost();
 }
 /** 实时说话人识别的性能(手机上看负担):声纹耗时、标签延迟,有积压 / 丢句时才显示;排在识别后面,手机窄屏不用横划就能看到 */
@@ -439,31 +463,34 @@ function spkItems(item: (k: string, v: string | number, cls?: string) => HTMLEle
   const s = isFileSess() ? null : liveSpkStats();
   if (!s) return [];
   const e = item("ib.spk", s.embedMs == null ? "—" : t("ms", { ms: Math.round(s.embedMs) }));
-  e.title = t("ib.spkTip", { where: s.kind ? t("ib." + s.kind) : "—" });
+  setTitle(e, t("ib.spkTip", { where: s.kind ? t("ib." + s.kind) : "—" }));
   const l = item("ib.spkLag", s.lagMs == null ? "—" : fmtS(s.lagMs), s.lagMs != null && s.lagMs > 5000 ? "warn" : "");
-  l.title = t("ib.spkLagTip", { max: fmtS(s.lagMax) });
+  setTitle(l, t("ib.spkLagTip", { max: fmtS(s.lagMax) }));
   return [e, l, s.queue > 1 ? item("ib.spkQ", s.queue, "warn") : null, s.lost ? item("ib.spkLost", s.lost, "warn") : null];
 }
 // 费用估算(单价和计算见 cost.ts)
 const cost = {
   asr: Number(store.get("costAsr", "0")) || 0, mt: Number(store.get("costMt", "0")) || 0,
   total() { return this.asr + this.mt; },
-  save() { store.set("costAsr", String(this.asr)); store.set("costMt", String(this.mt)); },
+  save() { clearTimeout(this.timer); this.timer = undefined; store.set("costAsr", String(this.asr)); store.set("costMt", String(this.mt)); },
+  // 识别费用每秒都在涨:先记在内存,30 秒写一次 localStorage;停止、页面隐藏或关闭时 flush
+  timer: undefined as ReturnType<typeof setTimeout> | undefined,
+  later() { if (this.timer === undefined) this.timer = setTimeout(() => this.save(), 30_000); },
+  flush() { if (this.timer !== undefined) this.save(); },
 };
-let costShownAt = 0;
 function showCost() {
   const usd = (v: number) => "$" + v.toFixed(v < 1 ? 3 : 2);
-  $("#costOut").textContent = t("cost", { a: usd(cost.asr), m: usd(cost.mt), t: usd(cost.total()) });
+  setText($("#costOut"), t("cost", { a: usd(cost.asr), m: usd(cost.mt), t: usd(cost.total()) }));
 }
 function addAsrCost(seconds: number, model = cfg.asrModel): void {
   cost.asr += asrCost(seconds, model);
-  if (performance.now() - costShownAt > 1000) { costShownAt = performance.now(); cost.save(); showLat(); }
+  cost.later(); showLatThrottled();
 }
 function addMtCost(model: string, u: Usage | null | undefined, extra = 0): void {
   const usd = mtCost(model, u, extra);
   if (usd === null) return; // 没有 usage 或 ChatGPT 订阅:不计费
   cost.mt += usd;
-  cost.save(); showLat();
+  cost.later(); showLat();
 }
 // 开着说话人识别时还在停顿处断句(PAUSE):一句里尽量只有一个人
 setInterval(() => {
@@ -542,11 +569,11 @@ function setStatus(key: string, kind?: string, extra = ""): void { statusKey = k
 
 // ---------- 麦克风 → 24 kHz PCM16 ----------
 let stream: MediaStream | null = null, actx: AudioContext | null = null, tap: AudioWorkletNode | null = null, wakeLock: WakeLockSentinel | null = null;
-let rs: Resampler | null = null, agc = new Agc(), gainShownAt = 0;
+let rs: Resampler | null = null, agc = new Agc();
 // 数字增益:离声源远、收音小声时放大(见 audio.ts);信息栏上的倍数每秒最多刷新一次
 function applyGain(x: Float32Array): Float32Array {
   x = agc.apply(x, cfg.gain, cfg.maxGain, cfg.agcTarget);
-  if (x.length && state.running && !micBroken && performance.now() - gainShownAt > 1000) { gainShownAt = performance.now(); showLat(); }
+  if (x.length && state.running && !micBroken) showLatThrottled();
   return x;
 }
 // 信号格:放大后的音量分 5 格,只在格数变化时改 DOM
@@ -625,6 +652,7 @@ function stop() {
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   $("#go").textContent = t("live.start"); $("#go").classList.remove("stop");
   setSignal(0); showLat();
+  flushLines(); cost.flush();
   setStatus("status.stopped");
 }
 $("#go").onclick = () => (isFileSess() ? (fileJob.active ? filePause() : fileStart()) : state.running ? stop() : start());
@@ -903,7 +931,7 @@ function emitTimed(text: string, s: number, e: number): void {
   for (const p of splitTimed(text, s, e, ["ja", "zh"].includes(cfg.tpl.source))) {
     diag.asr++; const line = addLine(++state.nextId, p.text); setLineTime(line, Math.round(p.s), Math.round(p.e)); queue.push(line);
     const j = lines.findIndex((l) => l !== line && l.ms != null && l.ms > line.ms!);
-    if (j >= 0) { lines.splice(lines.indexOf(line), 1); lines.splice(j, 0, line); lines[j + 1].el.before(line.el); }
+    if (j >= 0) { lines.splice(lines.indexOf(line), 1); lines.splice(j, 0, line); line.el.classList.remove("recent"); lines[j + 1].el.before(line.el); markRecent(); }
   }
   pumpTranslate(); showLat(); saveLines();
 }
@@ -913,6 +941,7 @@ function fileFinish(ss: Session): void {
   ss.done = true; ss.progress = J.total; saveSessions();
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   setGoFile(); setStatus("status.done", "on"); fileProgress();
+  flushLines(); cost.flush();
   spkAfterFile(ss); // 开着说话人识别:自动识别;之前识别过:先按已有声纹结果标注新字幕,GPT 判定重做
 }
 function filePause(isErr?: boolean): void {
@@ -921,6 +950,7 @@ function filePause(isErr?: boolean): void {
   J.phase = isErr ? "error" : "paused";
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   setGoFile(); setStatus(isErr ? "status.paused" : "status.paused", isErr ? "err" : "warn"); fileProgress();
+  flushLines(); cost.flush(); // 文件会话的「停止」
 }
 function setGoFile() {
   if (!isFileSess()) return;
@@ -1136,7 +1166,7 @@ show(["home", "tpl", "live", "create"].includes(store.get("view", "")) ? store.g
 // 收音中离开页面先确认(iOS 不一定弹,字幕反正已存本地)
 window.addEventListener("beforeunload", (e) => { if (state.running) { e.preventDefault(); e.returnValue = ""; } });
 // 切到后台 / 关页面前把防抖中的字幕写掉(iOS 回收后台标签页时不一定有 beforeunload)
-window.addEventListener("pagehide", flushLines);
-document.addEventListener("visibilitychange", () => { if (document.hidden) flushLines(); });
+window.addEventListener("pagehide", () => { flushLines(); cost.flush(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) { flushLines(); cost.flush(); } });
 // 给端到端测试用的观察口(模块作用域里的状态外面看不到)
-Object.assign(window, { __t: { get lines() { return lines; }, get spk() { return state.spk; }, liveAudio, concatAudio, spkEngine, lspk: liveSpkDebug, liveSpk, transcriptText, setPickFor: (v: typeof pickFor) => (pickFor = v), subtitleFile, fileConfig, sessionConfig, makeRecap } });
+Object.assign(window, { __t: { get lines() { return lines; }, flush: () => (flushLines(), lastWrite), get spk() { return state.spk; }, liveAudio, concatAudio, spkEngine, lspk: liveSpkDebug, liveSpk, transcriptText, setPickFor: (v: typeof pickFor) => (pickFor = v), subtitleFile, fileConfig, sessionConfig, makeRecap } });

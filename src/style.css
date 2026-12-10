@@ -287,8 +287,9 @@ header h1 { font-size: 16px; letter-spacing: .01em; }
 .row { padding: 14px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent); transition: opacity .3s; }
 .row .tgt { letter-spacing: .01em; }
 .row .src { margin-top: 5px; line-height: 1.5; }
-#log .row:has(~ .row ~ .row) > :not(.lwho) { opacity: .62; } /* 说话人标签不跟着变淡,小字淡了看不清 */
-#log .row:has(~ .row ~ .row):hover > * { opacity: 1; }
+/* .recent 由 main.ts 的 markRecent 维护(最新两行);不用 :has(~ .row ~ .row),那样每加一行都要让前面所有行重新匹配样式 */
+#log .row:not(.recent) > :not(.lwho) { opacity: .62; } /* 说话人标签不跟着变淡,小字淡了看不清 */
+#log .row:not(.recent):hover > * { opacity: 1; }
 .empty.sep { display: flex; align-items: center; gap: 12px; font-size: 12px; padding: 16px 0; }
 .empty.sep::before, .empty.sep::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 #emptyHint { display: grid; justify-items: center; gap: 14px; text-align: center; padding: 18vh 24px 0; font-size: 14px; line-height: 1.7; max-width: 420px; margin: 0 auto; }
