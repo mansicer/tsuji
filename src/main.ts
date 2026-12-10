@@ -55,14 +55,16 @@ function showLogin(): void {
 async function loadConfig(): Promise<void> {
   try {
     const c = await api.getConfig();
-    srvUser = c.user || ""; fillModels(c); showAccount();
+    srvUser = c.user || ""; fillModels(c); showAccount(); $("#srvWarn").hidden = true;
     if (!state.running && !fileJob.active) loadSettings(); else showModelHints();
     if (state.view === "tpl") renderHome();
   } catch (e) {
     console.warn("server config unavailable", e);
     const err = e as api.ApiError;
     if (err.login) return; // 登录框已经弹出,登录后再取
-    if (err.status === 401) flash(t("status.authBad"));
+    // 取不到配置时页面上一直留着说明(以前只闪一下提示,看起来像能用):没配置登录方式 / 没有权限 / 连不上服务器
+    $("#srvWarnText").textContent = err.setup ? t("srv.setup") : err.status === 401 ? t("status.authBad") : t("srv.down", { m: err.message || String(e) });
+    $("#srvWarn").hidden = false;
   }
   void syncTemplates();
 }
@@ -1104,6 +1106,7 @@ $("#logout").onclick = async () => {
   await api.logout().catch((e) => console.warn(e));
   store.set("srvTemplates", null); store.set("srvCaps", null); location.reload();
 };
+$("#srvRetry").onclick = () => void loadConfig();
 void loadConfig();
 await loadLineStore();
 migrateToSessions();

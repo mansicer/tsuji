@@ -27,16 +27,17 @@ function setCaps(c: ServerConfig): void {
 }
 /** 服务器返回的错误:status 是 HTTP 状态(401 = 没登录);login = 这个部署可以用密码登录(该弹登录框) */
 export class ApiError extends Error {
-  status: number; login: boolean;
-  constructor(status: number, msg: string, login = false) { super(`${status}: ${msg}`); this.status = status; this.login = login; }
+  status: number; login: boolean; setup: boolean;
+  /** login:要用访问密码登录;setup:服务器没配置任何登录方式(没设 ACCESS_PASSWORD,前面也没有登录代理) */
+  constructor(status: number, msg: string, login = false, setup = false) { super(`${status}: ${msg}`); this.status = status; this.login = login; this.setup = setup; }
 }
 type Fetch = typeof fetch;
 
 async function fail(res: Response): Promise<ApiError> {
   const txt = await res.text().catch(() => "");
-  let msg = txt, login = false;
-  try { const j = JSON.parse(txt); if (j && typeof j.error === "string") msg = j.error; login = res.status === 401 && !!(j && j.login); } catch {}
-  return new ApiError(res.status, msg.slice(0, 300), login);
+  let msg = txt, login = false, setup = false;
+  try { const j = JSON.parse(txt); if (j && typeof j.error === "string") msg = j.error; login = res.status === 401 && !!(j && j.login); setup = res.status === 401 && !!(j && j.setup); } catch {}
+  return new ApiError(res.status, msg.slice(0, 300), login, setup);
 }
 /** 任何请求得到「401 + login」时调用(main.ts 弹登录框) */
 let onLogin: (() => void) | null = null;

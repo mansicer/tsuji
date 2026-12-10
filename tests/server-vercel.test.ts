@@ -54,6 +54,14 @@ async function start(o: Partial<ServerOpts>): Promise<string> {
 }
 const jpost = (url: string, body: unknown, headers: Record<string, string> = {}) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
 
+describe("没配置登录方式", () => {
+  it("没密码、没用户头、没默认用户:401 并带 setup:true", async () => {
+    const r = await fetch((await start({})) + "/config");
+    expect(r.status).toBe(401);
+    expect(await r.json()).toMatchObject({ setup: true, error: expect.stringContaining("ACCESS_PASSWORD") });
+  });
+});
+
 describe("密码登录", () => {
   let url: string;
   beforeAll(async () => { url = await start({ accessPassword: "hunter2", authSecret: "s3cret" }); });
@@ -100,7 +108,7 @@ describe("密码登录", () => {
   it("没设 ACCESS_PASSWORD 时 /login 404,401 不带 login", async () => {
     const u = await start({});
     expect((await jpost(u + "/login", { password: "x" })).status).toBe(404);
-    expect(await (await fetch(u + "/config")).json()).toEqual({ error: "not logged in" });
+    expect(await (await fetch(u + "/config")).json()).toMatchObject({ setup: true });
   });
 });
 

@@ -471,4 +471,7 @@ footer > * { min-width: 0; } /* grid 子项默认按内容撑宽:不换行的说
 #login .card { width: min(380px, 100%); gap: 12px; padding: 20px; box-shadow: 0 12px 40px rgba(0, 0, 0, .18); }
 #login h2 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 8px; }
 #loginErr { color: var(--bad); }
+#srvWarn { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 19; width: min(640px, calc(100% - 32px)); display: flex; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--bad); border-radius: 12px; background: var(--bg); color: var(--bad); font-size: 14px; line-height: 1.5; box-shadow: 0 8px 30px rgba(0, 0, 0, .25); }
+#srvWarn[hidden] { display: none; }
+#srvWarn span { flex: 1; }
 #logoutBox { align-items: center; justify-content: space-between; }

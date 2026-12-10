@@ -97,7 +97,7 @@ function core(o: ServerOpts) {
     const u = (Array.isArray(h) ? h[0] : h)?.trim();
     return u || (skey ? verifySession(skey, readCookie(req.headers.cookie, COOKIE)) : null) || o.defaultUser || null;
   }
-  const unauth = () => new HttpError(401, "not logged in", o.accessPassword ? { login: true } : undefined);
+  const unauth = () => new HttpError(401, o.accessPassword ? "not logged in" : `server not configured: set ACCESS_PASSWORD, or put an auth proxy that sets the ${o.userHeader} header in front`, o.accessPassword ? { login: true } : { setup: true });
 
   // ---------- 上游 ----------
   async function post(base: string, key: string, path: string, body: unknown, extra: Record<string, string> = {}, signal?: AbortSignal): Promise<Response> {

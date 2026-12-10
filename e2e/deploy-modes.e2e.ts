@@ -109,3 +109,14 @@ test("without creator resume: one attempt, no X-Relay-Job header", async ({ page
   expect(calls.length).toBe(1);
   expect(Object.keys(calls[0]).map((k) => k.toLowerCase())).not.toContain("x-relay-job");
 });
+
+test("服务器没配置登录方式:页面上一直留着说明,不弹登录框", async ({ page }) => {
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    window.fetch = async (url: any, opt: any) => String(url).includes("/api/config") ? new Response(JSON.stringify({ error: "server not configured", setup: true }), { status: 401 }) : real(url, opt);
+  });
+  await page.goto("./");
+  await expect(page.locator("#srvWarn")).toBeVisible();
+  await expect(page.locator("#srvWarnText")).toContainText("ACCESS_PASSWORD");
+  await expect(page.locator("#login")).toBeHidden();
+});

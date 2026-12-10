@@ -100,7 +100,7 @@ Extra environment variables:
 User resolution order: `USER_HEADER` → valid session cookie → `DEFAULT_USER` → 401. Without `ACCESS_PASSWORD`, `USER_HEADER` and `DEFAULT_USER`, every request is 401 (a deployment is never open by accident; the Vercel button makes `ACCESS_PASSWORD` required).
 
 ### Additions to `GET /config`
-`{ ..., asrMode: "relay" | "token", serverTemplates: boolean, login: boolean }` — `login` = this deployment uses password login (so the client can show a logout button). `/config` itself answers 401 `{ error, login: true }` when not logged in and password login is available, so the client knows to show the login form.
+`{ ..., asrMode: "relay" | "token", serverTemplates: boolean, login: boolean }` — `login` = this deployment uses password login (so the client can show a logout button). `/config` itself answers 401 `{ error, login: true }` when not logged in and password login is available, so the client knows to show the login form. When no sign-in method is configured at all (no `ACCESS_PASSWORD`, no user header, no `DEFAULT_USER`), every 401 carries `setup: true` instead and the client shows a persistent notice telling the deployer to set `ACCESS_PASSWORD`.
 
 ### `POST /login` / `POST /logout`
 `/login` body `{ password, name? }`. On success sets cookie `tsuji_session` (HttpOnly, Secure when the request is https, SameSite=Lax, Path=/, 30 days) holding `name` (default `"default"`, trimmed, max 40 chars) + expiry + HMAC; returns `{ user }`. Wrong password → 401 after a ~500 ms delay. Compare in constant time. `/logout` clears the cookie. Server templates are per `name`.
