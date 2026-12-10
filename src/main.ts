@@ -317,7 +317,7 @@ function isShort(s: string): boolean {
 function tryMerge(line: Line): boolean {
   if (isFileSess()) return false; // 文件会话按说话人断句:不合并,免得把不同人的话拼成一行
   const i = lines.indexOf(line), prev = lines[i - 1];
-  if (i < 1 || !prev.done || !prev.tgt || !prev.el.isConnected || prev.tgt.length > 60) return false;
+  if (i < 1 || !prev.done || !prev.tgt || !prev.el.isConnected || prev.el.nextElementSibling !== line.el || prev.tgt.length > 60) return false; // 中间隔着「已中断」行就不并
   if (+line.t - +(prev.tEnd || prev.t) > MERGE_GAP_MS || !isShort(line.src)) return false;
   prev.src += " " + line.src; prev.tgt += " " + line.tgt; prev.raw += " " + line.raw; prev.tEnd = line.t;
   if (line.endMs != null) prev.endMs = line.endMs;
