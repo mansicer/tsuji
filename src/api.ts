@@ -20,12 +20,14 @@ export interface ServerConfig {
   asrMode?: "relay" | "token"; serverTemplates?: boolean; login?: boolean; creatorResume?: boolean;
   /** relay 的 /asr 收二进制 PCM16 帧(旧服务器没有,只认 JSON 的 append) */
   asrBinary?: boolean;
+  /** 服务器缓存翻译模板,/translate 可以只带 tplHash(旧服务器没有,一直发全文) */
+  tplHash?: boolean;
 }
 /** 服务器的能力:取到 /config 后更新并存本机,刷新后在 /config 回来之前也按上次的来 */
-export interface Caps { asrMode: "relay" | "token"; serverTemplates: boolean; login: boolean; creatorResume: boolean; asrBinary: boolean }
-export const caps: Caps = { asrMode: "relay", serverTemplates: true, login: false, creatorResume: true, asrBinary: false, ...(store.json("srvCaps", {}) as Partial<Caps>) };
+export interface Caps { asrMode: "relay" | "token"; serverTemplates: boolean; login: boolean; creatorResume: boolean; asrBinary: boolean; tplHash: boolean }
+export const caps: Caps = { asrMode: "relay", serverTemplates: true, login: false, creatorResume: true, asrBinary: false, tplHash: false, ...(store.json("srvCaps", {}) as Partial<Caps>) };
 function setCaps(c: ServerConfig): void {
-  Object.assign(caps, { asrMode: c.asrMode === "token" ? "token" : "relay", serverTemplates: c.serverTemplates !== false, login: !!c.login, creatorResume: c.creatorResume !== false, asrBinary: !!c.asrBinary });
+  Object.assign(caps, { asrMode: c.asrMode === "token" ? "token" : "relay", serverTemplates: c.serverTemplates !== false, login: !!c.login, creatorResume: c.creatorResume !== false, asrBinary: !!c.asrBinary, tplHash: !!c.tplHash });
   store.set("srvCaps", JSON.stringify(caps));
 }
 /** 服务器返回的错误:status 是 HTTP 状态(401 = 没登录);login = 这个部署可以用密码登录(该弹登录框) */
@@ -74,7 +76,8 @@ export async function deleteTemplate(id: string): Promise<void> { await call("/t
 // ---------- 翻译 ----------
 export type TplText = Pick<Template, "name" | "source" | "target" | "description" | "style" | "asrPrompt" | "glossary">;
 export interface TranslateReq {
-  model: string; effort?: string; tpl: TplText; memo: string[];
+  /** tplHash:见 docs/server-api.md;服务器已确认过这个哈希时不带 tpl,没缓存会回 409 needTpl */
+  model: string; effort?: string; tpl?: TplText; tplHash?: string; memo: string[];
   context: { src: string; tgt: string }[]; segments: { id: number; asr: string }[];
 }
 export interface TranslateRes { items: { id: number; src: string; tgt: string }[]; memory: Partial<MemoOps>; usage: UsageList }

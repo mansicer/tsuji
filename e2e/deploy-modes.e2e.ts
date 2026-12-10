@@ -177,3 +177,29 @@ test("有服务器模板时,恢复示例模板走服务器", async ({ page }) =>
   await expect(page.locator("#tplList .card", { hasText: "Example" })).toHaveCount(1);
   expect(await page.evaluate(() => window.__api.includes("POST /templates/examples"))).toBe(true);
 });
+
+test("template is sent once per content: later batches carry only the hash, a lost cache costs one resend", async ({ page }) => {
+  const errors = await openApp(page);
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await page.evaluate(() => { window.__delay = 100; });
+  await start(page);
+  await say(page, "一つ目"); await translated(page, 1);
+  await say(page, "二つ目"); await translated(page, 2);
+  expect(await page.evaluate(() => window.__tplSent)).toEqual([true, false]);
+  await page.evaluate(() => { window.__tplCache = {}; }); // 服务器重启,缓存没了
+  await say(page, "三つ目"); await translated(page, 3);
+  expect(await page.evaluate(() => window.__tplSent)).toEqual([true, false, false, true]);
+  expect((await lines(page)).at(-1)![1]).toContain("T:三つ目");
+  expect(errors).toEqual([]);
+});
+
+test("old server without tplHash: every batch carries the full template", async ({ page }) => {
+  await useConfig(page, { tplHash: false });
+  await openApp(page);
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await page.evaluate(() => { window.__delay = 100; });
+  await start(page);
+  await say(page, "一つ目"); await translated(page, 1);
+  await say(page, "二つ目"); await translated(page, 2);
+  expect(await page.evaluate(() => window.__tplSent)).toEqual([true, true]);
+});
