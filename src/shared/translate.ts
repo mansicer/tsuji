@@ -5,8 +5,12 @@ import { parseGlossary, type Glossary } from "../glossary";
 import { srcName, tgtName } from "./langs";
 
 export interface TranslateTpl { name?: string; source?: string; target?: string; description?: string; style?: string; asrPrompt?: string; glossary?: string | Glossary }
-export interface TranslateReq { tpl: TranslateTpl; memo: string[]; context: { src: string; tgt: string }[]; segments: { id: number; asr: string }[] }
+export interface TranslateReq { tpl: TranslateTpl; tplHash?: string; memo: string[]; context: { src: string; tgt: string }[]; segments: { id: number; asr: string }[] }
 
+/** 模板哈希(tplHash)哈希的文字:进提示词的全部模板字段按固定顺序;客户端用 SHA-256 hex,服务器用同一函数核对 */
+export function tplCanon(t: TranslateTpl): string {
+  return JSON.stringify([t.name ?? "", t.source ?? "", t.target ?? "", t.description ?? "", t.style ?? "", t.asrPrompt ?? "", t.glossary ?? ""]);
+}
 /** glossary 可以是模板里的文本,也可以是解析好的 { people, terms } */
 export function toGlossary(g: TranslateTpl["glossary"]): Glossary {
   return typeof g === "string" || g == null ? parseGlossary(g) : { people: g.people || [], terms: g.terms || [] };
