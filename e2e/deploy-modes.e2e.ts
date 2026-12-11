@@ -137,7 +137,7 @@ test("without creator resume: one attempt, no X-Relay-Job header", async ({ page
   await page.click("#newTpl");
   await page.fill("#chatInput", "做一个模板");
   await page.click("#chatSend");
-  await expect(page.locator("#chatLog .msg.note").last()).toContainText("network down");
+  await expect(page.locator("#chatLog .msg.note").last()).toContainText(/网络连接失败|Network error/); // 原始错误(network down)只进控制台
   const calls = await page.evaluate(() => (window as any).__creator);
   expect(calls.length).toBe(1);
   expect(Object.keys(calls[0]).map((k) => k.toLowerCase())).not.toContain("x-relay-job");
@@ -150,7 +150,8 @@ test("服务器没配置登录方式:页面上一直留着说明,不弹登录框
   });
   await page.goto("./");
   await expect(page.locator("#srvWarn")).toBeVisible();
-  await expect(page.locator("#srvWarnText")).toContainText("ACCESS_PASSWORD");
+  await expect(page.locator("#srvWarnText")).toContainText(/尚未完成设置|not set up yet/);
+  await expect(page.locator("#srvWarnText")).not.toContainText("ACCESS_PASSWORD"); // 配置步骤写在 README,不给使用者看
   await expect(page.locator("#login")).toBeHidden();
 });
 
@@ -199,12 +200,14 @@ test("重置到初始设置:设置回到默认,补回示例模板,自己的模�
   // 当前会话(假数据里的 sA)改两项设置
   await page.evaluate(() => { const g = document.querySelector<HTMLInputElement>("#maxGain")!; g.value = "10"; g.dispatchEvent(new Event("input")); const c = document.querySelector<HTMLInputElement>("#showSrc")!; c.checked = false; c.dispatchEvent(new Event("input")); });
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("jls.sessions") || "[]").find((x: any) => x.id === "sA").settings.maxGain)).toBe("10");
+  await page.check("#showDiag");
   // 第一次点只是确认,什么都不变
   await page.click("#resetAll");
   expect(await page.evaluate(() => localStorage.getItem("jls.uiLang"))).toBe("zh");
   await page.click("#resetAll");
   await expect(page.locator("#maxGain")).toHaveValue("40");
   await expect(page.locator("#showSrc")).toBeChecked();
+  await expect(page.locator("#showDiag")).not.toBeChecked();
   // 界面语言回到浏览器语言(测试浏览器是 en-US)
   expect(await page.evaluate(() => localStorage.getItem("jls.uiLang"))).toBe("en");
   await expect(page.locator("#resetAll")).toHaveText("Reset done");
@@ -280,4 +283,17 @@ test("old server without tplHash: every batch carries the full template", async 
   await say(page, "一つ目"); await translated(page, 1);
   await say(page, "二つ目"); await translated(page, 2);
   expect(await page.evaluate(() => window.__tplSent)).toEqual([true, true]);
+});
+
+test("信息栏:默认只显示待翻译、错误和费用,打开「显示诊断信息」后显示增益和耗时", async ({ page }) => {
+  await openApp(page);
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  const ib = page.locator("#ibItems");
+  await expect(ib).toContainText("Spend");
+  await expect(ib).not.toContainText("Gain");
+  await expect(ib).not.toContainText("Translation");
+  await page.click("#openSettings"); await page.check("#showDiag"); await page.click("#closeSettings");
+  await expect(ib).toContainText("Gain");
+  await expect(ib).toContainText("Translation");
+  expect(await page.evaluate(() => localStorage.getItem("jls.showDiag"))).toBe("1");
 });

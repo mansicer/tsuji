@@ -2,6 +2,7 @@ import "./style.css";
 import { ASR_MODEL, MT_MODEL, CT_MODEL, VAD, BUILD } from "./config";
 import { EXAMPLES } from "./shared/examples";
 import * as api from "./api";
+import { errText } from "./errors";
 import { parseGlossary } from "./glossary";
 import { fmtClock, subtitleFile } from "./subtitle";
 import { LineStore, mergeLegacy } from "./linestore";
@@ -66,7 +67,7 @@ async function loadConfig(): Promise<void> {
     const err = e as api.ApiError;
     if (err.login) return; // 登录框已经弹出,登录后再取
     // 取不到配置时页面上一直留着说明(以前只闪一下提示,看起来像能用):没配置登录方式 / 没有权限 / 连不上服务器
-    $("#srvWarnText").textContent = err.setup ? t("srv.setup") : err.status === 401 ? t("status.authBad") : t("srv.down", { m: err.message || String(e) });
+    $("#srvWarnText").textContent = err.setup ? t("srv.setup") : err.status === 401 ? t("status.authBad") : t("srv.down");
     $("#srvWarn").hidden = false;
   }
   void syncTemplates();
@@ -153,7 +154,7 @@ function putTemplate(tp: Template): void {
   if (scope === "server") {
     srvGen++; setSrvTemplates(srvTemplates().filter((x) => x.id !== tp.id).concat({ ...clean, scope: "server" }));
     if (userTemplates().some((x) => x.id === tp.id)) store.set("templates", JSON.stringify(userTemplates().filter((x) => x.id !== tp.id)));
-    api.putTemplate({ ...clean, scope: "server" }).catch((e) => { console.error(e); flash(t("flash.tplSave") + e.message); });
+    api.putTemplate({ ...clean, scope: "server" }).catch((e) => { console.error(e); flash(t("flash.tplSave") + errText(e)); });
   } else {
     store.set("templates", JSON.stringify(userTemplates().filter((x) => x.id !== tp.id).concat(clean)));
     if (srvTemplates().some((x) => x.id === tp.id)) dropServer(tp.id);
@@ -162,7 +163,7 @@ function putTemplate(tp: Template): void {
 }
 function dropServer(id: string): void {
   srvGen++; setSrvTemplates(srvTemplates().filter((x) => x.id !== id));
-  api.deleteTemplate(id).catch((e) => { console.error(e); flash(t("flash.tplDel") + e.message); });
+  api.deleteTemplate(id).catch((e) => { console.error(e); flash(t("flash.tplDel") + errText(e)); });
 }
 function removeTemplate(id: string): void {
   if (srvTemplates().some((x) => x.id === id)) dropServer(id);
@@ -203,6 +204,7 @@ function loadSettings() {
   for (const [id, d] of Object.entries(AUDIO_DEFAULTS)) { const e = $("#" + id), v = sget(id, String(d)); if (e.type === "checkbox") e.checked = v === "true"; else e.value = v; }
   $("#showSrc").checked = sget("showSrc", "1") === "1";
   $("#tgtSize").value = sget("tgtSize", "24");
+  $("#showDiag").checked = store.get("showDiag", "") === "1";
   applySettings();
 }
 function applySettings() {
@@ -234,6 +236,7 @@ function applySettings() {
   for (const [id, d] of [["asrModel", DEF.asr], ["mtModel", DEF.mt], ["mtEffort", DEF.mtEffort], ["tgtSize", "24"]]) sset(id, $("#" + id).value === d ? null : $("#" + id).value);
   saveAudioSettings();
   sset("showSrc", $("#showSrc").checked ? null : "0");
+  store.set("showDiag", $("#showDiag").checked ? "1" : null);
 }
 
 // ---------- 字幕列表 ----------
@@ -453,14 +456,16 @@ function showLat() {
     setText(n.k, t(k)); setText(n.b, String(v)); if (n.e.className !== "ib " + cls) n.e.className = "ib " + cls;
     return n.e;
   };
+  // 平时只显示待翻译、错误和费用;增益、耗时、说话人识别等在设置里打开「显示诊断信息」后才显示
+  const dg = !!$("#showDiag").checked, live = dg && !isFileSess();
   const box = $("#ibItems"), items = [
-    isFileSess() ? null : item("ib.gain", gain), isFileSess() ? null : item("ib.asr", asr), ...spkItems(item), item("ib.mt", fmtS(lat.mt)), item("ib.avg", fmtS(lat.mtAvg)),
+    live ? item("ib.gain", gain) : null, live ? item("ib.asr", asr) : null, ...(dg ? spkItems(item) : []), dg ? item("ib.mt", fmtS(lat.mt)) : null, dg ? item("ib.avg", fmtS(lat.mtAvg)) : null,
     queue.length ? item("ib.queue", queue.length, "warn") : null,
-    item("ib.lines", diag.asr), item("ib.noise", diag.noise), item("ib.err", diag.err, diag.err ? "bad" : ""),
+    dg ? item("ib.lines", diag.asr) : null, dg ? item("ib.noise", diag.noise) : null, dg || diag.err ? item("ib.err", diag.err, diag.err ? "bad" : "") : null,
     item("ib.cost", "$" + cost.total().toFixed(cost.total() < 1 ? 3 : 2)),
   ].filter(Boolean) as HTMLElement[];
   if (items.length !== box.children.length || items.some((e, i) => box.children[i] !== e)) box.replaceChildren(...items);
-  setTitle($("#infobar"), t("ib.deltas", { n: diag.deltas })); setTitle($("#signal"), t("ib.level"));
+  setTitle($("#signal"), t("ib.level"));
   showCost();
 }
 /** 实时说话人识别的性能(手机上看负担):声纹耗时、标签延迟,有积压 / 丢句时才显示;排在识别后面,手机窄屏不用横划就能看到 */
@@ -539,7 +544,7 @@ function checkBacklog(ws: WebSocket, chunkBytes: number): void {
 function asrFail(e: unknown, retry: () => void, giveUp: (msg: string) => void): void {
   console.warn("asr token", e);
   const st = (e as api.ApiError).status;
-  if (st && st < 500 && st !== 429) giveUp(st === 401 ? t("status.authBad") : (e as Error).message);
+  if (st && st < 500 && st !== 429) giveUp(st === 401 ? t("status.authBad") : errText(e));
   else retry();
 }
 function connect() {
@@ -583,7 +588,7 @@ function bindWs(ws: WebSocket) {
     } else if (m.type === "error") {
       const msg = (m.error && (m.error.message || m.error.code)) || "?";
       console.error(m);
-      flash(t("flash.asr") + msg); diag.err++; showLat();
+      flash(t("flash.asr") + errText(msg)); diag.err++; showLat();
       if (/api key|auth|unauthorized|invalid_api_key/i.test(msg)) { stop(); setStatus("status.authBad", "err"); }
     }
   };
@@ -690,7 +695,7 @@ document.addEventListener("visibilitychange", () => {
 async function start() {
   applySettings();
   if (!window.isSecureContext || !navigator.mediaDevices) { setStatus("status.https", "err"); flash(t("flash.https")); return; }
-  try { await startMic(); } catch (e) { setStatus("status.noMic", "err"); flash(t("flash.mic") + (e as Error).message); return; }
+  try { await startMic(); } catch (e) { console.error(e); setStatus("status.noMic", "err"); flash(t("flash.mic") + errText(e)); return; }
   state.running = true; micBroken = false; lastSampleAt = performance.now(); retryDelay = RETRY_MIN; gapFrom = 0;
   $("#go").textContent = t("live.stop"); $("#go").classList.add("stop");
   keepAwake();
@@ -764,7 +769,7 @@ async function restartMic() {
   } catch (e) {
     console.error(e);
     setStatus("status.micCant", "err");
-    if ((e as Error).name === "NotAllowedError") flash(t("flash.mic") + (e as Error).message);
+    if ((e as Error).name === "NotAllowedError") flash(t("flash.mic") + errText(e));
   } finally { micRestarting = false; }
 }
 
@@ -923,7 +928,7 @@ async function fileStart() {
   fileJob.active = true; fileJob.err = ""; setGoFile(); setStatus("status.processing", "on"); keepAwake();
   try {
     if (!fileJob.pcm) fileJob.pcm = await extractPcm(state.mediaBlob, pcmCb);
-  } catch (e) { fileJob.active = false; fileJob.phase = "error"; fileJob.err = (e as Error).message; setGoFile(); fileProgress(); setStatus("status.paused", "err"); return; }
+  } catch (e) { console.error(e); fileJob.active = false; fileJob.phase = "error"; fileJob.err = errText(e); setGoFile(); fileProgress(); setStatus("status.paused", "err"); return; }
   if (!fileJob.active || state.curSess !== ss) return;
   fileJob.total = fileJob.pcm!.length / 24; ss.file!.duration = fileJob.total; saveSessions();
   fileJob.from = fileJob.pos = Math.min(ss.progress || 0, fileJob.total); fileJob.items = {}; fileJob.pending = 0; fileJob.forcedAt = []; fileJob.commitEnd = null; fileJob.lastEnd = fileJob.from; fileJob.speakFrom = null; fileJob.phase = "run";
@@ -967,7 +972,7 @@ function fileBind(ws2: WebSocket, ss: Session, c: ReturnType<typeof fileConfig>)
     } else if (m.type === "error") {
       const msg = (m.error && (m.error.message || m.error.code)) || "?";
       console.error(m); diag.err++; showLat();
-      if (/api key|auth|unauthorized|invalid_api_key/i.test(msg)) { J.err = msg; filePause(true); }
+      if (/api key|auth|unauthorized|invalid_api_key/i.test(msg)) { J.err = t("status.authBad"); filePause(true); }
     }
     fileProgress();
   };
@@ -1079,7 +1084,7 @@ function renderHome() {
       btn("card.dup", () => { putTemplate({ ...tp, id: newId(), name: tp.name + t("card.copy") }); renderHome(); }, false, "copy"),
       btn("card.export", () => exportTemplate(tp), false, "download"));
     const del: HTMLButtonElement = btn("card.del", () => {
-      if (!del.dataset.armed) { del.dataset.armed = "1"; del.textContent = t("card.delSure"); setTimeout(() => { delete del.dataset.armed; del.textContent = t("card.del"); }, 3000); return; }
+      if (!del.dataset.armed) { del.dataset.armed = "1"; del.textContent = t("confirm.again"); setTimeout(() => { delete del.dataset.armed; del.textContent = t("card.del"); }, 3000); return; }
       removeTemplate(tp.id); renderHome();
     }, false, "trash");
     btns.append(del);
@@ -1104,9 +1109,9 @@ async function restoreExamples(): Promise<void> {
  *  自己的模板、会话、字幕、其他会话的设置和费用记录都不动。点两次才执行 */
 $("#resetAll").onclick = async () => {
   const b = $("#resetAll");
-  if (!b.dataset.armed) { b.dataset.armed = "1"; b.textContent = t("set.resetAllSure"); setTimeout(() => { delete b.dataset.armed; b.textContent = t("set.resetAll"); }, 3000); return; }
+  if (!b.dataset.armed) { b.dataset.armed = "1"; b.textContent = t("confirm.again"); setTimeout(() => { delete b.dataset.armed; b.textContent = t("set.resetAll"); }, 3000); return; }
   delete b.dataset.armed;
-  for (const k of ["uiLang", "micId", "ctModel"]) store.set(k, null);
+  for (const k of ["uiLang", "micId", "ctModel", "showDiag"]) store.set(k, null);
   cfg.micId = "";
   state.sessDefaults = {}; store.set("sessDefaults", JSON.stringify({}));
   if (state.curSess) { state.curSess.settings = {}; saveSessions(); }
@@ -1114,7 +1119,7 @@ $("#resetAll").onclick = async () => {
   $("#uiLang").value = /^zh/i.test(navigator.language || "") ? "zh" : "en";
   $("#uiLang").onchange!(new Event("change")); // 换界面语言并刷新所有文字
   if (state.running) restartMic(); // 换回系统默认麦克风
-  try { await restoreExamples(); } catch (e) { console.error(e); flash(t("flash.tplSave") + (e as Error).message); return; }
+  try { await restoreExamples(); } catch (e) { console.error(e); flash(t("flash.resetFail") + errText(e)); return; }
   flashBtn(b, t("set.resetDone"));
 };
 $("#importFile").onchange = async (e: Event) => {
@@ -1168,6 +1173,7 @@ $("#uiLang").onchange = () => {
 ["#asrModel", "#mtModel", "#ctModel"].forEach((s) => $(s).addEventListener("change", showModelHints));
 $("#editCurTpl").onclick = () => { $("#settings").hidden = true; openCreator(sessTemplate(state.curSess) || cfg.tpl); };
 ["#showSrc", "#tgtSize"].forEach((s) => $(s).addEventListener("input", applySettings));
+$("#showDiag").addEventListener("input", () => { applySettings(); showLat(); });
 ["#maxGain", "#agcTarget", "#vad", "#silence", "#prefix", "#maxTurn", "#gain"].forEach((s) => $(s).addEventListener("input", applySettings));
 // 不放进 applySettings:启动时它比 tap 的声明先跑
 ["#maxGain", "#agcTarget", "#gain"].forEach((s) => $(s).addEventListener("input", sendGain));
@@ -1187,7 +1193,7 @@ $("#resetCost").onclick = (e: MouseEvent) => { cost.asr = cost.mt = 0; cost.save
 let clearArmed = false;
 $("#clearAll").onclick = (e: MouseEvent) => {
   const b = e.target as HTMLElement;
-  if (!clearArmed) { clearArmed = true; b.textContent = t("rec.clearSure"); setTimeout(() => { clearArmed = false; b.textContent = t("rec.clear"); }, 3000); return; }
+  if (!clearArmed) { clearArmed = true; b.textContent = t("confirm.again"); setTimeout(() => { clearArmed = false; b.textContent = t("rec.clear"); }, 3000); return; }
   lines.length = 0; history.length = 0; $("#log").replaceChildren(); clearArmed = false; b.textContent = t("rec.clear"); setMemo([]);
   cancelSave(); bumpGen(sessKey()); state.lineStore.set(sessKey(), null); if (state.curSess) { state.curSess.count = 0; delete state.curSess.gaps; saveSessions(); } showEmptyHint();
   liveSpkClear();
@@ -1208,7 +1214,7 @@ $("#recap").onclick = async (e: MouseEvent) => {
   if (!rows.length) { $("#recapOut").textContent = t("rec.recapEmpty"); return; }
   b.disabled = true; $("#recapOut").textContent = t("rec.recapBusy");
   try { $("#recapOut").textContent = await makeRecap(rows, (m) => ($("#recapOut").textContent = m)); }
-  catch (err) { $("#recapOut").textContent = t("rec.recapFail") + (err as Error).message; }
+  catch (err) { console.error(err); $("#recapOut").textContent = t("rec.recapFail") + errText(err); }
   b.disabled = false;
 };
 
@@ -1233,7 +1239,7 @@ $("#loginForm").onsubmit = async (e: Event) => {
     store.set("loginName", name || null); $("#loginPw").value = ""; $("#login").hidden = true;
     await loadConfig();
   } catch (err) {
-    $("#loginErr").textContent = (err as api.ApiError).status === 401 ? t("login.bad") : t("login.fail") + (err as Error).message; $("#loginErr").hidden = false;
+    $("#loginErr").textContent = (err as api.ApiError).status === 401 ? t("login.bad") : t("login.fail") + errText(err); $("#loginErr").hidden = false;
   } finally { b.disabled = false; b.textContent = t("login.go"); }
 };
 // 退出:服务器模板按名字存,本机缓存也清掉;刷新后 /config 401,弹登录框

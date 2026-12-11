@@ -64,6 +64,7 @@ How the Vercel deployment differs from self-hosting:
 - **Speech recognition** connects the browser directly to OpenAI using a short-lived client secret minted by the server, so audio does not pass through Vercel and your API key never leaves the server.
 - **API billing only**: every request is charged to your OpenAI API account. The ChatGPT-subscription relay below needs a long-running server.
 - **300-second function limit**: a long template-creator turn (web search plus large attachments) can be cut off and cannot be resumed; send it again.
+- If the page says the server is not set up yet, no sign-in method is configured: set `ACCESS_PASSWORD` in the project's environment variables (project → Settings → Environment Variables) and redeploy.
 - Changing `ACCESS_PASSWORD` signs everyone out. Other variables (`AUTH_SECRET`, `TEXT_API`, `MODELS_FILE`, …) are listed in [docs/server-api.md](docs/server-api.md#deployment-modes).
 
 ## Architecture
