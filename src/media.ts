@@ -9,10 +9,15 @@ let ffmpegP: Promise<FFmpeg> | null = null;
 export async function fetchProgress(url: string, onPct: ((p: number) => void) | null | undefined, guess: number): Promise<Uint8Array<ArrayBuffer>> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`${url.split("/").pop()} ${res.status}`);
-  const total = Number(res.headers.get("content-length")) || guess, rd = res.body!.getReader(), parts: Uint8Array[] = []; let got = 0;
-  for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got += value.length; onPct && onPct(Math.min(1, got / total)); }
-  const buf = new Uint8Array(got); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
-  return buf;
+  const total = Number(res.headers.get("content-length")) || guess, rd = res.body!.getReader(); let got = 0;
+  // 按预计大小一次分配、边下边写:不再分块存一份再拼一份(手机上峰值少一份 30 MB);超出(压缩传输、猜小了)才扩容
+  let buf = new Uint8Array(total);
+  for (;;) {
+    const { done, value } = await rd.read(); if (done) break;
+    if (got + value.length > buf.length) { const nb = new Uint8Array(Math.max(got + value.length, buf.length * 2)); nb.set(buf.subarray(0, got)); buf = nb; }
+    buf.set(value, got); got += value.length; onPct && onPct(Math.min(1, got / total));
+  }
+  return got === buf.length ? buf : buf.slice(0, got);
 }
 function loadFfmpeg(onPct: (p: number) => void): Promise<FFmpeg> {
   return (ffmpegP ||= (async () => {

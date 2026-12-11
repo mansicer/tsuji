@@ -39,6 +39,7 @@ Key files are read at request time (rotation needs no restart) and never logged.
 ### `GET /config`
 `{ user, models: { asr: string[], mt: string[], ct: string[] }, defaults: { asr, mt, ct, mtEffort } }`.
 Defaults: asr `gpt-live-transcribe`, mt `gpt-6-luna`, ct `gpt-6.1-sol`, mtEffort `medium`; the lists are the options currently in `index.html`.
+`tplHash: true` = `/translate` accepts a template hash instead of the full template (below). Servers without it get the full template on every batch.
 
 ### Templates (per user)
 - `GET /templates` → `{ templates: Template[] }`
@@ -53,6 +54,14 @@ Example templates (`src/shared/examples.ts`): the first `GET /templates` for a u
 Request: `{ model, effort?, tpl: { name, source, target, description, style, asrPrompt, glossary }, memo: string[], context: { src, tgt }[], segments: { id: number, asr: string }[] }`
 The server builds exactly the prompt the client used to build (`SYSTEM` + `SCHEMA` from `prompts.ts`, the "Running notes / Recent context / New ASR segments" user message), calls `TEXT_API/chat/completions` with a 30 s timeout.
 Response: `{ items: { id, src, tgt }[], memory: { add, drop }, usage }`.
+
+Template hash (when `/config` has `tplHash: true`): the request may also carry `tplHash` = lowercase hex SHA-256 of `tplCanon(tpl)` (`src/shared/translate.ts`: JSON array of name, source, target, description, style, asrPrompt, glossary, missing = `""`; source/target are the session's languages). These are all the template fields that reach the prompt.
+- `tpl` + `tplHash`: the server recomputes the hash (cheap) and, if it matches, caches the template for this user; on a mismatch it uses `tpl` for this request only.
+- `tplHash` without `tpl`: the server uses its cached template; if it has none, `409 { error: "template needed", needTpl: true }`. The client then resends the same batch with `tpl` + `tplHash`.
+
+The cache is in memory only (`server/tplcache.ts`): per user at most 20 hashes, all users together at most 32 Mi characters of template text, least recently used first out. A restart, another Vercel instance or eviction just costs one 409 and a resend. The client sends `tpl` on the first batch after page load and whenever it has not yet seen a success for that hash, and always when `crypto.subtle` is missing (plain-http LAN address). `memo` and `context` are sent in full every time.
+
+Client timeouts: 15 s per request (35 s with effort `high`); a timed-out, network-failed, 429 or 5xx batch is retried once before its lines are marked failed. A request the client abandons returns no `usage`, so it is not counted in the client's cost estimate (the upstream may still bill the part it processed).
 
 ### `POST /recap`
 Request: `{ model, tpl, rows: string[], budget?: number }`. Same chunking/merging logic the client had (`makeRecap`).
@@ -73,7 +82,7 @@ Optional header `X-Relay-Job: <id>` is forwarded. Resume: body `{ resume: true }
 Response: the upstream SSE stream passed through unchanged (so `readResponseStream` keeps working).
 
 ### `GET /asr?model=<asr model>` (WebSocket)
-Server checks the model, opens `REALTIME_API/realtime?intent=transcription` (ws/wss) with the bearer key and relays frames both ways. In the client's `session.update`, the server forces the transcription model to the one in the query string. Closing either side closes the other.
+Server checks the model, opens `REALTIME_API/realtime?intent=transcription` (ws/wss) with the bearer key and relays frames both ways. In the client's `session.update`, the server forces the transcription model to the one in the query string. Closing either side closes the other. Binary frames from the client are raw PCM16 audio (24 kHz mono, little-endian): the server wraps each one into `{"type":"input_audio_buffer.append","audio":"<base64>"}` before sending it upstream, so the client skips per-frame base64 and JSON. Text frames are relayed as before (older clients keep working). The client sends binary frames only when `/config` says `asrBinary: true`.
 
 ## Deployment modes
 
@@ -102,7 +111,7 @@ Extra environment variables:
 User resolution order: `USER_HEADER` → valid session cookie → `DEFAULT_USER` → 401. Without `ACCESS_PASSWORD`, `USER_HEADER` and `DEFAULT_USER`, every request is 401 (a deployment is never open by accident; the Vercel button makes `ACCESS_PASSWORD` required).
 
 ### Additions to `GET /config`
-`{ ..., asrMode: "relay" | "token", serverTemplates: boolean, login: boolean }` — `login` = this deployment uses password login (so the client can show a logout button). `/config` itself answers 401 `{ error, login: true }` when not logged in and password login is available, so the client knows to show the login form. When no sign-in method is configured at all (no `ACCESS_PASSWORD`, no user header, no `DEFAULT_USER`), every 401 carries `setup: true` instead and the client shows a persistent notice telling the deployer to set `ACCESS_PASSWORD`.
+`{ ..., asrMode: "relay" | "token", serverTemplates: boolean, login: boolean, asrBinary: boolean }` — `login` = this deployment uses password login (so the client can show a logout button); `asrBinary` = the `/asr` relay accepts binary PCM16 frames (only meaningful with `asrMode: "relay"`; missing means send JSON `input_audio_buffer.append` text frames). `/config` itself answers 401 `{ error, login: true }` when not logged in and password login is available, so the client knows to show the login form. When no sign-in method is configured at all (no `ACCESS_PASSWORD`, no user header, no `DEFAULT_USER`), every 401 carries `setup: true` instead and the client shows a persistent notice telling the deployer to set `ACCESS_PASSWORD`.
 
 ### `POST /login` / `POST /logout`
 `/login` body `{ password, name? }`. On success sets cookie `tsuji_session` (HttpOnly, Secure when the request is https, SameSite=Lax, Path=/, 30 days) holding `name` (default `"default"`, trimmed, max 40 chars) + expiry + HMAC; returns `{ user }`. Wrong password → 401 after a ~500 ms delay. Compare in constant time. `/logout` clears the cookie. Server templates are per `name`.

@@ -6,6 +6,7 @@ import type { GlossEntry } from "./glossary";
 import type { JudgeInput, JudgeOutput } from "./spk/judge";
 import type { JudgeApiGroup, JudgeApiLine } from "./spk/live-judge";
 import { store } from "./storage";
+import { toBase64 } from "./audio";
 
 /** 接口前缀:构建时由 VITE_API 决定,默认同站的 /api(反向代理去掉前缀后转给服务器) */
 export const API_BASE: string = (import.meta.env.VITE_API || "/api").replace(/\/+$/, "");
@@ -17,12 +18,16 @@ export interface ServerConfig {
   defaults: { asr: string; mt: string; ct: string; mtEffort: string };
   /** 部署方式(见 docs/server-api.md「Deployment modes」);旧服务器没有这些字段,按自托管处理 */
   asrMode?: "relay" | "token"; serverTemplates?: boolean; login?: boolean; creatorResume?: boolean;
+  /** relay 的 /asr 收二进制 PCM16 帧(旧服务器没有,只认 JSON 的 append) */
+  asrBinary?: boolean;
+  /** 服务器缓存翻译模板,/translate 可以只带 tplHash(旧服务器没有,一直发全文) */
+  tplHash?: boolean;
 }
 /** 服务器的能力:取到 /config 后更新并存本机,刷新后在 /config 回来之前也按上次的来 */
-export interface Caps { asrMode: "relay" | "token"; serverTemplates: boolean; login: boolean; creatorResume: boolean }
-export const caps: Caps = { asrMode: "relay", serverTemplates: true, login: false, creatorResume: true, ...(store.json("srvCaps", {}) as Partial<Caps>) };
+export interface Caps { asrMode: "relay" | "token"; serverTemplates: boolean; login: boolean; creatorResume: boolean; asrBinary: boolean; tplHash: boolean }
+export const caps: Caps = { asrMode: "relay", serverTemplates: true, login: false, creatorResume: true, asrBinary: false, tplHash: false, ...(store.json("srvCaps", {}) as Partial<Caps>) };
 function setCaps(c: ServerConfig): void {
-  Object.assign(caps, { asrMode: c.asrMode === "token" ? "token" : "relay", serverTemplates: c.serverTemplates !== false, login: !!c.login, creatorResume: c.creatorResume !== false });
+  Object.assign(caps, { asrMode: c.asrMode === "token" ? "token" : "relay", serverTemplates: c.serverTemplates !== false, login: !!c.login, creatorResume: c.creatorResume !== false, asrBinary: !!c.asrBinary, tplHash: !!c.tplHash });
   store.set("srvCaps", JSON.stringify(caps));
 }
 /** 服务器返回的错误:status 是 HTTP 状态(401 = 没登录);login = 这个部署可以用密码登录(该弹登录框) */
@@ -71,7 +76,8 @@ export async function deleteTemplate(id: string): Promise<void> { await call("/t
 // ---------- 翻译 ----------
 export type TplText = Pick<Template, "name" | "source" | "target" | "description" | "style" | "asrPrompt" | "glossary">;
 export interface TranslateReq {
-  model: string; effort?: string; tpl: TplText; memo: string[];
+  /** tplHash:见 docs/server-api.md;服务器已确认过这个哈希时不带 tpl,没缓存会回 409 needTpl */
+  model: string; effort?: string; tpl?: TplText; tplHash?: string; memo: string[];
   context: { src: string; tgt: string }[]; segments: { id: number; asr: string }[];
 }
 export interface TranslateRes { items: { id: number; src: string; tgt: string }[]; memory: Partial<MemoOps>; usage: UsageList }
@@ -139,10 +145,14 @@ export interface AsrToken { value: string; expires_at: number; url: string }
 export const asrToken = (model: string, session: unknown): Promise<AsrToken> => json("/asr/token", post({ model, session }));
 /** 每条连接用的会话配置,用来判断改设置时要不要重连(token 模式) */
 const asrSess = new WeakMap<WebSocket, string>();
+/** 按二进制帧送音频的连接:打开时就定下,中途 /config 变了也不换格式 */
+const asrBin = new WeakSet<WebSocket>();
 /** 打开识别连接。token 模式每次(重)连都要新令牌,配置在令牌里,不再发 session.update(也不发自己的模型) */
 export async function openAsr(model: string, session: unknown): Promise<WebSocket> {
   if (caps.asrMode !== "token") {
-    return new WebSocket(asrUrl(model)); // 连上后由 updateAsr 发 session.update
+    const ws = new WebSocket(asrUrl(model)); // 连上后由 updateAsr 发 session.update
+    if (caps.asrBinary) asrBin.add(ws);
+    return ws;
   }
   const tk = await asrToken(model, session);
   const ws = new WebSocket(tk.url, ["realtime", "openai-insecure-api-key." + tk.value]);
@@ -153,6 +163,12 @@ export async function openAsr(model: string, session: unknown): Promise<WebSocke
 export function updateAsr(ws: WebSocket, session: unknown): void {
   if (caps.asrMode !== "token") ws.send(JSON.stringify({ type: "session.update", session }));
   else if (asrSess.get(ws) !== JSON.stringify(session)) ws.close();
+}
+/** 送一块 24 kHz PCM16:relay 且服务器支持时直接发二进制(不逐帧 base64 + JSON),否则发 append 事件。返回这一块占的发送缓冲字节数 */
+export function sendAudio(ws: WebSocket, pcm: Int16Array): number {
+  if (asrBin.has(ws)) { ws.send(pcm as Int16Array<ArrayBuffer>); return pcm.byteLength; } // Resampler.chunk 的块各有自己的 ArrayBuffer
+  const m = JSON.stringify({ type: "input_audio_buffer.append", audio: toBase64(pcm) });
+  ws.send(m); return m.length;
 }
 export function asrUrl(model: string): string {
   const u = new URL(API_BASE + "/asr", location.href);

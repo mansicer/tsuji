@@ -35,7 +35,11 @@ export interface Session {
   rec?: RecInfo; recSession?: string;
   /** 文件会话:由哪个实时会话的录音转来 */
   fromLive?: string;
+  /** 实时会话的收音中断(见 main.ts 的 endGap),字幕里显示成「已中断 起–止」 */
+  gaps?: Gap[];
 }
+/** 一次收音中断:t0 / t1 = 墙钟起止毫秒;after = 中断前最后一行字幕的 id(行在它之后显示) */
+export interface Gap { t0: number; t1: number; after: number }
 
 /** 录音的一段:每次开始收音(含重开麦克风)一段。t0 / t1 = 墙钟起止毫秒;at = 开始时的会话音频时钟(有 live-audio.ts 时才有) */
 export interface RecPart { t0: number; t1: number; at?: number; mime: string; bytes: number }

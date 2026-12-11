@@ -6,7 +6,7 @@ export { test, expect } from "@playwright/test";
 declare global {
   interface Window {
     __t: any; __ws: any; __wss: any[]; __reqs: string[]; __done: number; __delay: number; __srv: { templates: Record<string, any> };
-    __cfg?: Record<string, unknown>; __api: string[]; __tokens: any[];
+    __cfg?: Record<string, unknown>; __api: string[]; __tokens: any[]; __tplSent: boolean[]; __tplCache: Record<string, unknown>;
   }
 }
 
@@ -34,11 +34,12 @@ export const useConfig = (page: Page, extra: Record<string, unknown>) => page.ad
 
 /**
  * 假 WebSocket(测试里用 emit 推识别结果;记下 url 和子协议)和假的服务器接口:
- * /api/config(按 useConfig 改);/api/login、/api/logout;/api/asr/token(token 模式,请求记在 __tokens);/api/templates 增删查(存 sessionStorage);/api/translate 延迟 __delay 毫秒,译文为 "T:" + 原文,并记一条翻译记忆。
+ * /api/config(按 useConfig 改);/api/login、/api/logout;/api/asr/token(token 模式,请求记在 __tokens);/api/templates 增删查(存 sessionStorage);/api/translate 延迟 __delay 毫秒,译文为 "T:" + 原文,并记一条翻译记忆;
+ * 和真服务器一样缓存 tplHash(/config 带 tplHash: true,只带哈希又没缓存时回 409),__tplSent 记每个翻译请求带没带模板全文。
  * __api 记每个接口请求(「方法 路径」);__reqs 里记每个翻译请求:按服务器的拼法写出上下文(「原文 → 译文」)和新句
  */
 function fakes() {
-  window.__wss = []; window.__reqs = []; window.__done = 0; window.__delay = 1500; window.__api = []; window.__tokens = [];
+  window.__wss = []; window.__reqs = []; window.__done = 0; window.__delay = 1500; window.__api = []; window.__tokens = []; window.__tplSent = []; window.__tplCache = {};
   class FakeWS {
     readyState = 0; sent: string[] = []; onopen: any; onmessage: any; onclose: any; url: string; protocols: string[];
     constructor(url: string, protocols?: string | string[]) { this.url = url; this.protocols = protocols == null ? [] : ([] as string[]).concat(protocols); window.__ws = this; window.__wss.push(this); setTimeout(() => { this.readyState = 1; this.onopen && this.onopen(); }, 50); }
@@ -64,7 +65,7 @@ function fakes() {
     }
     if (path === "/logout") { sessionStorage.removeItem("srv.user"); return ok({ ok: true }); }
     if (password && !sessionStorage.getItem("srv.user")) return err(401, { error: "login required", login: true });
-    if (path === "/config") return ok({ user: sessionStorage.getItem("srv.user") || "test", models: { asr: ["gpt-transcribe", "gpt-live-transcribe"], mt: ["gpt-6.1-sol", "gpt-6-luna"], ct: ["gpt-6.1-sol", "gpt-6-luna"] }, defaults: { asr: "gpt-live-transcribe", mt: "gpt-6-luna", ct: "gpt-6.1-sol", mtEffort: "medium" }, ...(password ? { login: true } : {}), ...extra });
+    if (path === "/config") return ok({ user: sessionStorage.getItem("srv.user") || "test", models: { asr: ["gpt-transcribe", "gpt-live-transcribe"], mt: ["gpt-6.1-sol", "gpt-6-luna"], ct: ["gpt-6.1-sol", "gpt-6-luna"] }, defaults: { asr: "gpt-live-transcribe", mt: "gpt-6-luna", ct: "gpt-6.1-sol", mtEffort: "medium" }, tplHash: true, ...(password ? { login: true } : {}), ...extra });
     if (path === "/asr/token") {
       window.__tokens.push(JSON.parse(String(opt!.body)));
       return ok({ value: "ek_test" + window.__tokens.length, expires_at: Math.floor(Date.now() / 1000) + 600, url: "wss://api.openai.com/v1/realtime?intent=transcription" });
@@ -84,6 +85,9 @@ function fakes() {
     }
     if (path === "/translate") {
       const b = JSON.parse(String(opt!.body)), segs = b.segments;
+      window.__tplSent.push(!!b.tpl);
+      if (b.tplHash && b.tpl) window.__tplCache[b.tplHash] = b.tpl;
+      else if (b.tplHash && !window.__tplCache[b.tplHash]) return err(409, { error: "template needed", needTpl: true });
       window.__reqs.push("Recent context:\n" + (b.context.map((c: any) => `${c.src} → ${c.tgt}`).join("\n") || "(none)") + "\n\nNew ASR segments:\n" + JSON.stringify(segs));
       await new Promise((r) => setTimeout(r, window.__delay));
       window.__done++;
@@ -106,6 +110,8 @@ export async function openApp(page: Page, before?: () => void) {
 }
 
 export async function reload(page: Page) {
+  // 字幕防抖 5 秒才写;关页面时的 flush 赶不上卸载(IndexedDB 写到一半会被中止),先写完再刷新,和真人隔一会儿再刷新一样
+  await page.evaluate(() => window.__t.flush());
   await page.reload();
   await page.waitForFunction(() => window.__t);
 }
@@ -120,7 +126,7 @@ export async function start(page: Page) {
 export const say = (page: Page, text: string) =>
   page.evaluate((x) => window.__ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: x, transcript: x }), text);
 
-/** 等第 n 个翻译请求返回,再多等一会儿让防抖保存跑完 */
+/** 等第 n 个翻译请求返回,再多等一会儿让页面更新完(字幕的保存防抖 5 秒,要看存储就 reload 或停止) */
 export async function translated(page: Page, n: number) {
   await page.waitForFunction((k) => window.__done >= k, n);
   await page.waitForTimeout(800);

@@ -2,7 +2,7 @@
 import { createModel, runEmbed } from "./infer";
 import type { Model } from "./infer";
 
-export type WorkerReq = { op: "load"; buf: Uint8Array } | { op: "embed"; pcm: Float32Array };
+export type WorkerReq = { op: "load"; buf: Uint8Array<ArrayBuffer> } | { op: "embed"; pcm: Float32Array };
 export type WorkerIn = WorkerReq & { id: number };
 export type WorkerOut = { id: number; vec?: Float32Array; err?: string };
 let model: Model | null = null;

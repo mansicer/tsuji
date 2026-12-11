@@ -14,6 +14,7 @@ import { makeRecap } from "../src/shared/recap";
 import { CREATOR_SCHEMA, CREATOR_SYSTEM } from "../src/shared/creator";
 import { LIVE_JUDGE_SCHEMA, liveJudgePrompt, liveJudgeSystem, type JudgeApiGroup, type JudgeApiLine } from "../src/shared/live-judge-prompt";
 import { EXAMPLES } from "../src/shared/examples";
+import { tplCache, tplHash } from "./tplcache";
 import { fileStore, redisFromEnv, redisStore, type RedisCfg, type TemplateStore, type Tpl } from "./store";
 import { COOKIE, readCookie, sameSecret, sessionCookie, sessionKey, signSession, verifySession } from "./auth";
 
@@ -88,6 +89,7 @@ function core(o: ServerOpts) {
   const asrMode = o.asrMode || "relay";
   const store: TemplateStore | null = o.redis ? redisStore(o.redis) : o.dataDir ? fileStore(o.dataDir) : null;
   const skey = o.accessPassword ? sessionKey(o.accessPassword, o.authSecret) : "";
+  const tpls = tplCache(); // /translate 收到过的模板,客户端之后只发 tplHash
   async function models(): Promise<ModelCfg> {
     if (!o.modelsFile) return MODELS;
     const j = JSON.parse(await readFile(o.modelsFile, "utf8"));
@@ -168,7 +170,7 @@ function core(o: ServerOpts) {
 
     if (p === "/config" && m === "GET") {
       const c = await models();
-      return send(res, 200, { user, models: c.models, defaults: c.defaults, asrMode, serverTemplates: !!store, login: !!o.accessPassword, creatorResume: !!o.creatorResume });
+      return send(res, 200, { user, models: c.models, defaults: c.defaults, asrMode, serverTemplates: !!store, login: !!o.accessPassword, creatorResume: !!o.creatorResume, asrBinary: true, tplHash: true });
     }
 
     if (p === "/templates" && m === "GET") {
@@ -216,7 +218,10 @@ function core(o: ServerOpts) {
       return send(res, 200, { value: d.value, expires_at: d.expires_at, url: wsBase(o.realtimeApi) + "/realtime?intent=transcription" });
     }
     if (p === "/translate") {
-      const b = await readBody(req, BODY_MAX), model = await checkModel("mt", b.model);
+      const b = await readBody(req, BODY_MAX), model = await checkModel("mt", b.model), h = typeof b.tplHash === "string" ? b.tplHash : "";
+      // 带全文:核对哈希(SHA-256 很便宜)再缓存,对不上就只用这一次;只带哈希:没缓存就 409 让客户端补传
+      if (h && b.tpl) { if (tplHash(b.tpl) === h) tpls.put(user, h, b.tpl); }
+      else if (h) { b.tpl = tpls.get(user, h); if (!b.tpl) throw new HttpError(409, "template needed", { needTpl: true }); }
       const ctl = abortOnClose(res), timer = setTimeout(() => ctl.abort(new HttpError(504, "upstream timeout")), TRANSLATE_TIMEOUT);
       try {
         const r = await chat({ model, ...(b.effort ? { reasoning_effort: b.effort } : {}), messages: translateMessages(b as TranslateReq), response_format: TRANSLATE_FORMAT }, ctl.signal);
@@ -338,7 +343,8 @@ export function createApp(o: ServerOpts): Server {
     const buf: [RawData, boolean][] = [];
     const closeCode = (c: number) => (c >= 1000 && c <= 4999 && c !== 1004 && c !== 1005 && c !== 1006 && c !== 1015 ? c : 1011);
     const force = (data: RawData, bin: boolean): [RawData | string, boolean] => {
-      if (bin) return [data, bin];
+      // 二进制帧是 PCM16 音频(asrBinary):客户端省掉逐帧 base64 和 JSON,这里包成 append 再给上游
+      if (bin) return [JSON.stringify({ type: "input_audio_buffer.append", audio: (Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data)).toString("base64") }), false];
       try {
         const msg = JSON.parse(data.toString());
         if (msg && msg.type === "session.update" && msg.session) {

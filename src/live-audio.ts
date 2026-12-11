@@ -32,7 +32,10 @@ export class LiveAudio {
   private commitEnd: number | null = null;
   constructor(readonly sec = 60) { this.buf = new Int16Array(SR * sec); }
 
-  /** onSamples 每块都调,不管 WebSocket 连没连上 */
+  /**
+   * onSamples 每块都调,不管 WebSocket 连没连上。收音中断(iOS 后台静音、重开麦克风)时没有块进来,时钟就停走:
+   * 服务端的 audio_*_ms 也只数收到的采样,两边仍然对得上,所以中断不补时间(补了反而错位);中断前后的音频在缓冲里首尾相接
+   */
   push(pcm: Int16Array): void {
     const cap = this.buf.length;
     if (pcm.length > cap) { this.total += pcm.length - cap; pcm = pcm.subarray(pcm.length - cap); } // 只留最后 cap 个

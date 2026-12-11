@@ -9,6 +9,7 @@ import * as api from "./api";
 import type { Usage } from "./cost";
 import { state, cfg, lines, type Line, type Session } from "./state";
 import { $, el, flash } from "./dom";
+import { tplCanon } from "./shared/translate";
 
 export interface TranslateDeps {
   /** 待翻译的行(识别、文件处理往里放) */
@@ -50,13 +51,17 @@ export async function pumpTranslate(): Promise<void> {
   const batch = queue.splice(0, 6);
   const tplId = cfg.tpl.id, ss = state.curSess, key = sessKey(ss), gen = curGen(key);
   try {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 35000); // 服务器那边 30 秒超时,这里多留一点
-    const mtStart = performance.now(), model = cfg.mtModel;
-    const data = await api.translate({
-      model, ...(cfg.mtEffort ? { effort: cfg.mtEffort } : {}), tpl: tplText(), memo: state.memo,
+    const mtStart = performance.now(), model = cfg.mtModel, tpl = tplText(), ms = mtTimeout(cfg.mtEffort);
+    const body = {
+      model, ...(cfg.mtEffort ? { effort: cfg.mtEffort } : {}), memo: state.memo,
       context: history.slice(-8).map((l) => ({ src: l.src, tgt: l.tgt })), segments: batch.map((l) => ({ id: l.id, asr: l.raw })),
-    }, ctl.signal).finally(() => clearTimeout(timer));
+    };
+    const attempt = () => { const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), ms); return sendBatch(body, tpl, ctl.signal).finally(() => clearTimeout(timer)); };
+    // 失败重试一次(同一批、同一份请求);会话被清空或当前会话换了模板时结果用不上,不重试。超时中止的那次没有 usage,不计费
+    const data = await attempt().catch((e) => {
+      if (!retriable(e) || curGen(key) !== gen || (ss === state.curSess && cfg.tpl.id !== tplId)) throw e;
+      console.warn(e); return attempt();
+    });
     for (const u of data.usage || []) addMtCost(u.model || model, u.usage);
     lat.mt = performance.now() - mtStart; mtHist.push(lat.mt); if (mtHist.length > 10) mtHist.shift();
     lat.mtAvg = mtHist.reduce((a, b) => a + b, 0) / mtHist.length; showLat();
@@ -86,6 +91,35 @@ export async function pumpTranslate(): Promise<void> {
     state.translating = false;
     pumpTranslate();
   }
+}
+/** 单次请求超时:服务器上游超时 30 秒;high 推理本来就慢,按原来的 35 秒,其余 15 秒没回来多半是卡住了,重试比干等快 */
+export const mtTimeout = (effort: string): number => (effort === "high" ? 35000 : 15000);
+/** 超时、网络错误、5xx、429 值得重试;其余 4xx(模型不允许、没登录)重试也一样 */
+export const retriable = (e: unknown): boolean => !(e instanceof api.ApiError) || e.status >= 500 || e.status === 408 || e.status === 429;
+
+/** 服务器确认收过全文的模板哈希:之后同一哈希只发哈希(页面刷新后清空,第一批总带全文) */
+const tplAcked = new Set<string>();
+let lastCanon = "", lastHash = "";
+/** 模板哈希 = SHA-256(tplCanon) 的 hex;没有 crypto.subtle(非 https 的局域网地址)时为 "",照旧每批发全文 */
+export async function tplHashOf(tpl: api.TplText): Promise<string> {
+  const c = tplCanon(tpl);
+  if (c === lastCanon) return lastHash;
+  if (!globalThis.crypto?.subtle) return "";
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(c)));
+  lastCanon = c; lastHash = Array.from(d, (x) => x.toString(16).padStart(2, "0")).join("");
+  return lastHash;
+}
+/** 发一批:服务器支持(caps.tplHash)且确认过这个哈希时不带 tpl;服务器回 409(没缓存:重启、换实例、被淘汰)就带全文重发同一批 */
+export async function sendBatch(body: Omit<api.TranslateReq, "tpl" | "tplHash">, tpl: api.TplText, signal?: AbortSignal, send = api.translate): Promise<api.TranslateRes> {
+  const h = api.caps.tplHash ? await tplHashOf(tpl) : "";
+  const go = (full: boolean) => send({ ...body, ...(h ? { tplHash: h } : {}), ...(full ? { tpl } : {}) }, signal);
+  if (h && tplAcked.has(h)) {
+    try { return await go(false); }
+    catch (e) { if (!(e instanceof api.ApiError && e.status === 409)) throw e; tplAcked.delete(h); }
+  }
+  const r = await go(true);
+  if (h) tplAcked.add(h);
+  return r;
 }
 /** 发给服务器的模板文字部分(语言按当前会话) */
 export function tplText(): api.TplText {

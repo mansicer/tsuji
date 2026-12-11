@@ -46,7 +46,11 @@ export function initSessions(deps: SessionDeps): void {
 // ---------- 会话 ----------
 // 会话 = {id, name, tplId, source, target, settings, createdAt, updatedAt, count};字幕存在 IndexedDB 的 lines:<id>
 // settings 只存和默认值不同的项;没有会话时这些项存在 sessDefaults,作为新会话的初始值
-export function saveSessions(): void { store.set("sessions", JSON.stringify(state.sessions)); }
+export function saveSessions(): void { clearTimeout(sessTimer); sessTimer = undefined; store.set("sessions", JSON.stringify(state.sessions)); }
+// 字幕保存时顺带改的条数和更新时间:每次都要 JSON 整个会话列表,所以最多 30 秒写一次;flushLines 里 flushSessions 立刻写
+let sessTimer: ReturnType<typeof setTimeout> | undefined;
+export function saveSessionsSoon(): void { if (sessTimer === undefined) sessTimer = setTimeout(saveSessions, 30_000); }
+export function flushSessions(): void { if (sessTimer !== undefined) saveSessions(); }
 function sessSettings(): Record<string, string> { return state.curSess ? (state.curSess.settings ||= {}) : state.sessDefaults; }
 export function sget(k: string, d: string): string { const v = sessSettings()[k]; return v == null ? d : String(v); }
 export function sset(k: string, v: unknown): void { const o = sessSettings(); if (v == null) delete o[k]; else o[k] = String(v); if (state.curSess) saveSessions(); else store.set("sessDefaults", JSON.stringify(state.sessDefaults)); }
@@ -124,6 +128,7 @@ export function migrateToSessions(): void {
 function sessTranscript(arr: SavedLine[]): string { return arr.filter((l) => l.src || l.tgt).map((l) => `[${l.s != null ? fmtClock(l.s as number) : new Date(l.t as number).toTimeString().slice(0, 8)}] ${l.tgt}\n           ${l.src}`).join("\n"); }
 export function fileName(name: string | null | undefined): string { return (name || "subs").replace(/[\\/:*?"<>|\s]+/g, "_").slice(0, 60); }
 export function renderSessions(): void {
+  d.flushLines(); // 条数和更新时间在防抖的保存里才更新
   const list = $("#sessList");
   list.replaceChildren();
   if (!state.sessions.length) { list.append(el("div", { className: "emptyList", textContent: t("home.noSessions") })); return; }
@@ -149,7 +154,7 @@ export function renderSessions(): void {
       el("div", { className: "btns" },
         btn("sess.continue", () => { useSession(ss.id); d.show("live"); }, true, "play"),
         btn("sess.rename", rename, false, "edit"),
-        btn("sess.export", () => download(fileName(ss.name) + ".txt", sessTranscript(state.lineStore.get(ss.id))), false, "download"),
+        btn("sess.export", () => (d.flushLines(), download(fileName(ss.name) + ".txt", sessTranscript(state.lineStore.get(ss.id)))), false, "download"),
         del)));
   }
 }

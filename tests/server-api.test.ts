@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { createApp } from "../server/app";
+import { tplCache, tplHash } from "../server/tplcache";
+import { tplCanon } from "../src/shared/translate";
 import { SYSTEM } from "../src/prompts";
 import { parseGlossary } from "../src/glossary";
 
@@ -58,6 +60,7 @@ describe("config 和权限", () => {
     expect(j.user).toBe("alice");
     expect(j.defaults).toEqual({ asr: "gpt-live-transcribe", mt: "gpt-6-luna", ct: "gpt-6.1-sol", mtEffort: "medium" });
     expect(j.models.asr).toContain("gpt-transcribe");
+    expect(j.asrBinary).toBe(true); // /asr 收二进制音频帧
   });
   it("没有用户头时 401", async () => {
     expect((await fetch(base + "/config")).status).toBe(401);
@@ -122,6 +125,49 @@ describe("/translate", () => {
     reply = (_s, res) => { res.writeHead(429); res.end("slow down"); };
     const r = await post("/translate", { model: "gpt-6-luna", tpl, memo: [], context: [], segments: [] });
     expect(r.status).toBe(429); expect((await r.json()).error).toBe("slow down");
+  });
+  it("tplHash:带全文时缓存,之后只带哈希用缓存;没缓存 409;按用户分开;哈希对不上不缓存", async () => {
+    expect((await (await fetch(base + "/config", { headers: as("alice") })).json()).tplHash).toBe(true);
+    const tp2 = { ...tpl, glossary: "其他 | | 别的" }, h = tplHash(tp2), seg = { memo: [], context: [], segments: [{ id: 1, asr: "x" }] };
+    const miss = await post("/translate", { model: "gpt-6-luna", tplHash: h, ...seg });
+    expect(miss.status).toBe(409); expect(await miss.json()).toEqual({ error: "template needed", needTpl: true });
+    expect(seen.length).toBe(0);
+    expect((await post("/translate", { model: "gpt-6-luna", tpl: tp2, tplHash: h, ...seg })).status).toBe(200);
+    expect((await post("/translate", { model: "gpt-6-luna", tplHash: h, ...seg })).status).toBe(200);
+    expect(seen[1].body.messages[0].content).toBe(seen[0].body.messages[0].content);
+    expect(seen[1].body.messages[0].content).toContain("别的");
+    expect((await post("/translate", { model: "gpt-6-luna", tplHash: h, ...seg }, "bob")).status).toBe(409);
+    // 哈希对不上:这次照用 tpl,但不按这个哈希缓存
+    expect((await post("/translate", { model: "gpt-6-luna", tpl, tplHash: "f".repeat(64), ...seg })).status).toBe(200);
+    expect((await post("/translate", { model: "gpt-6-luna", tplHash: "f".repeat(64), ...seg })).status).toBe(409);
+  });
+  it("tplHash:每个用户最多 20 条,最久没用的先淘汰", async () => {
+    const seg = { memo: [], context: [], segments: [] }, hs: string[] = [];
+    for (let i = 0; i < 21; i++) { const t = { ...tpl, name: "n" + i }, h = tplHash(t); hs.push(h); expect((await post("/translate", { model: "gpt-6-luna", tpl: t, tplHash: h, ...seg }, "carol")).status).toBe(200); }
+    expect((await post("/translate", { model: "gpt-6-luna", tplHash: hs[0], ...seg }, "carol")).status).toBe(409);
+    expect((await post("/translate", { model: "gpt-6-luna", tplHash: hs[1], ...seg }, "carol")).status).toBe(200);
+  });
+});
+
+describe("tplCache", () => {
+  it("按用户最近使用淘汰;总字数超上限时淘汰最久没用的用户的最旧一条", () => {
+    const c = tplCache(2, 3 * tplCanon({ name: "a" }).length);
+    c.put("u", "1", { name: "a" }); c.put("u", "2", { name: "b" });
+    expect(c.get("u", "1")).toEqual({ name: "a" }); // 1 变成最近用过
+    c.put("u", "3", { name: "c" });
+    expect(c.get("u", "2")).toBeUndefined(); expect(c.get("u", "1")).toBeTruthy();
+    expect(c.get("v", "1")).toBeUndefined(); // 按用户分开
+    c.put("v", "9", { name: "z" }); // 总数到 3 条,刚好不超
+    expect(c.size()).toEqual({ users: 2, entries: 3, chars: 3 * tplCanon({ name: "a" }).length });
+    c.put("w", "8", { name: "y" }); // 超了:最久没用的是 u,删 u 最旧的(3,因为 1 刚用过)
+    expect(c.get("u", "3")).toBeUndefined(); expect(c.get("u", "1")).toBeTruthy(); expect(c.get("w", "8")).toBeTruthy();
+    c.put("u", "1", { name: "a" }); // 重复放同一个哈希不重复计数
+    expect(c.size().entries).toBe(3);
+  });
+  it("服务器哈希和浏览器 crypto.subtle 算的一致", async () => {
+    const t = { name: "Show", source: "ja", target: "zh-Hans", glossary: "a | | b", description: "含 emoji 😀 和引号 \"" };
+    const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tplCanon(t))));
+    expect(tplHash(t)).toBe(Array.from(d, (x) => x.toString(16).padStart(2, "0")).join(""));
   });
 });
 
@@ -202,6 +248,23 @@ describe("/asr", () => {
     expect(JSON.parse(upMsgs[0]).session.audio.input.transcription).toEqual({ model: "gpt-transcribe", language: "ja" });
     expect(JSON.parse(upMsgs[1])).toEqual({ type: "input_audio_buffer.append", audio: "AAA" });
     expect(got).toEqual([{ type: "echo", n: 1 }, { type: "echo", n: 2 }]);
+    const closed = new Promise((r) => ws.on("close", r));
+    for (const c of wssUp.clients) c.close(1000, "bye");
+    await closed;
+  });
+  it("二进制帧当 PCM16 音频包成 append 转给上游,文本帧照旧原样转", async () => {
+    upMsgs.length = 0;
+    const ws = open("?model=gpt-transcribe");
+    await new Promise((r) => ws.on("open", r));
+    const pcm = Int16Array.from([0, 1, -1, 32767, -32768]);
+    ws.send(pcm, { binary: true }); // 上游可能还没连上:先缓存的也要包
+    ws.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+    await new Promise<void>((r) => { const t = setInterval(() => { if (upMsgs.length >= 2) { clearInterval(t); r(); } }, 10); });
+    ws.send(new Uint8Array([1, 2, 3, 4]), { binary: true }); // 上游已连上后直接转的
+    await new Promise<void>((r) => { const t = setInterval(() => { if (upMsgs.length >= 3) { clearInterval(t); r(); } }, 10); });
+    expect(JSON.parse(upMsgs[0])).toEqual({ type: "input_audio_buffer.append", audio: Buffer.from(pcm.buffer).toString("base64") });
+    expect(JSON.parse(upMsgs[1])).toEqual({ type: "input_audio_buffer.commit" });
+    expect(JSON.parse(upMsgs[2])).toEqual({ type: "input_audio_buffer.append", audio: "AQIDBA==" });
     const closed = new Promise((r) => ws.on("close", r));
     for (const c of wssUp.clients) c.close(1000, "bye");
     await closed;
