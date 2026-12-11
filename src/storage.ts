@@ -34,6 +34,8 @@ export const idb = {
   put(k: string, v: unknown) { return this.run("readwrite", (st) => st.put(v, k)); },
   get(k: string): Promise<any> { return this.run("readonly", (st) => st.get(k)); },
   del(k: string) { return this.run("readwrite", (st) => st.delete(k)); },
+  /** 一个事务里写入和删除,中途失败整个回滚 */
+  batch(puts: [string, unknown][], dels: string[]) { return puts.length || dels.length ? this.run("readwrite", (st) => { let rq!: IDBRequest; for (const [k, v] of puts) rq = st.put(v, k); for (const k of dels) rq = st.delete(k); return rq; }) : Promise.resolve(); },
   /** 删掉某前缀的所有键(录音块 rec:<id>:*) */
   delPrefix(prefix: string) { return this.run("readwrite", (st) => st.delete(IDBKeyRange.bound(prefix, prefix + "\uffff"))); },
   async entries(prefix: string): Promise<[string, unknown][]> {
@@ -57,10 +59,18 @@ export const lsKV: KV = {
   },
   async put(k, v) { localStorage.setItem("jls." + k, JSON.stringify(v)); },
   async del(k) { localStorage.removeItem("jls." + k); },
+  // localStorage 没有事务:写到一半写满就把已写的键改回原值,再删旧键,和 IndexedDB 一样要么全成要么全不成
+  async batch(puts, dels) {
+    const prev: [string, string | null][] = [];
+    try { for (const [k, v] of puts) { prev.push([k, localStorage.getItem("jls." + k)]); localStorage.setItem("jls." + k, JSON.stringify(v)); } }
+    catch (e) { for (const [k, v] of prev.reverse()) { try { v === null ? localStorage.removeItem("jls." + k) : localStorage.setItem("jls." + k, v); } catch {} } throw e; }
+    for (const k of dels) localStorage.removeItem("jls." + k);
+  },
 };
 // 两种存储都被禁用(例如 Safari「阻止所有 Cookie」):不持久化,页面照常能用
 export const noKV: KV = {
   async entries() { return []; },
   async put() { throw new DOMException("storage unavailable", "SecurityError"); },
   async del() {},
+  async batch(puts) { if (puts.length) throw new DOMException("storage unavailable", "SecurityError"); },
 };

@@ -84,6 +84,12 @@ test("relay with asrBinary: audio goes out as raw PCM16 binary frames, control e
   const f = await frames(page);
   expect(f[0]).toBe("session.update");
   expect(f.slice(1).every((x: string) => x === "bin:4800")).toBe(true); // 100 ms @ 24 kHz × 2 字节
+  // AudioWorklet 每 100 ms 交一块:2 秒内约 20 帧(不再按 128 帧的渲染量子发)
+  const n0 = (await frames(page)).length; await page.waitForTimeout(2000);
+  const per2s = (await frames(page)).length - n0;
+  expect(per2s).toBeGreaterThanOrEqual(15); expect(per2s).toBeLessThanOrEqual(25);
+  const bins = await page.evaluate(() => window.__ws.sent.filter((m: any) => typeof m !== "string").map((m: any) => [m instanceof Int16Array && m.length === 2400, m.some((v: number) => v !== 0)]));
+  expect(bins.every((x: boolean[]) => x[0])).toBe(true); expect(bins.some((x: boolean[]) => x[1])).toBe(true); // 假麦克风每秒响一下:有不是静音的块
   await page.click("#go");
   expect(errors).toEqual([]);
 });

@@ -6,7 +6,8 @@ import { parseGlossary } from "./glossary";
 import { fmtClock, subtitleFile } from "./subtitle";
 import { LineStore, mergeLegacy } from "./linestore";
 import { store, storageFailed, setStorageWarn, idb, lsKV } from "./storage";
-import { toBase64, CHUNK, Resampler, Agc, sigStep } from "./audio";
+import { toBase64, CHUNK, Agc, sigStep, type Block, type GainCfg } from "./audio";
+import workletUrl from "./audio-worklet.ts?worker&url";
 import { getUiLang, setUiLang, t, LANGS, TARGETS, srcName, tgtName, CJK } from "./i18n";
 import { extractPcm, splitTimed, concatAudio } from "./media";
 import { asrPrompt, keywords } from "./prompts";
@@ -16,7 +17,7 @@ import type { KV } from "./linestore";
 import type { Usage } from "./cost";
 import type { ExtractCallbacks } from "./media";
 import { $, el, flash, flashBtn, download } from "./dom";
-import { initSessions, saveSessions, saveSessionsSoon, flushSessions, sget, sset, sessTemplate, newSession, useSession, refreshTemplate, migrateToSessions, fileName, renderSessions } from "./sessions";
+import { initSessions, saveSessions, saveSessionsSoon, flushSessions, sget, sset, sessTemplate, newSession, useSession, switchSession, refreshTemplate, migrateToSessions, fileName, renderSessions } from "./sessions";
 import { initTranslate, pumpTranslate, loadMemo, setMemo, tplText } from "./translate";
 import { creator, openCreator, renderCreator, initCreator } from "./creator";
 import { liveAudio, lineAudio, PAUSE } from "./live-audio";
@@ -269,18 +270,18 @@ function addLine(id: number, raw: string): Line {
   return line;
 }
 // 字幕存到本地(按会话分开,见 linestore.ts):刷新、误触下拉刷新、iOS 回收标签页之后打开还在。
-// 每次都整个数组写 IndexedDB,一句要触发 2-3 次,所以防抖 5 秒;停止、切会话、导出、页面隐藏或关闭时 flushLines 立刻写
+// 一句要触发 2-3 次,防抖 1 秒;存储按 100 行一块只写变了的块(通常只有最后一块)。停止、切会话、导出、页面隐藏或关闭时 flushLines 立刻写
 let saveLinesTimer: ReturnType<typeof setTimeout> | undefined, pendingSave: (() => void) | null = null, lastWrite: Promise<unknown> = Promise.resolve();
 function saveLines() {
   clearTimeout(saveLinesTimer);
   const ss = state.curSess, key = sessKey(ss), gen = curGen(key);
   pendingSave = () => {
     pendingSave = null;
-    if (curGen(key) !== gen) return;
+    if (curGen(key) !== gen || (ss && !state.sessions.includes(ss))) return; // 会话已删除(删当前会话时切换要先读下一个会话,中间可能还有保存)
     lastWrite = state.lineStore.set(key, lines.map((l) => ({ id: l.id, raw: l.raw, src: l.src, tgt: l.tgt, t: l.t.getTime(), done: l.done, ...(l.ms != null ? { s: l.ms, e: l.endMs } : {}), ...(l.aStart != null ? { as: l.aStart, ae: l.aEnd } : {}), ...(l.spk != null ? { k: l.spk, kc: l.spc, ...(l.spkBy ? { kb: l.spkBy } : {}) } : {}), ...(l.lspk ? { lg: l.lspk.g, ln: l.lspk.name, ls: l.lspk.src, lc: l.lspk.conf } : {}) })));
     if (ss) { ss.count = lines.length; ss.updatedAt = Date.now(); saveSessionsSoon(); }
   };
-  saveLinesTimer = setTimeout(pendingSave, 5000);
+  saveLinesTimer = setTimeout(pendingSave, 1000);
 }
 /** 切换会话、关页面前:把还在防抖里的保存立刻写掉(lines 马上要被清空) */
 function flushLines() { clearTimeout(saveLinesTimer); if (pendingSave) pendingSave(); flushSessions(); liveSpkFlush(); }
@@ -342,9 +343,12 @@ function renderLine(line: Line, merge = true): void {
   line.el.querySelector(".src")!.textContent = breakLong(line.src);
   scrollEnd();
 }
-function scrollEnd() { if (follow) { const m = $("#log"); m.scrollTop = m.scrollHeight; } }
+// 一句要调 2-3 次,每次读 scrollHeight 都强制同步排版:合并到下一帧只做一次(恢复会话时几百行也只排一次)。后台时 rAF 不跑,回到前台 scrollNow 立刻补上
+let scrollRaf = 0;
+function scrollEnd() { if (follow && !scrollRaf) scrollRaf = requestAnimationFrame(scrollNow); }
+function scrollNow() { cancelAnimationFrame(scrollRaf); scrollRaf = 0; if (follow) { const m = $("#log"); m.scrollTop = m.scrollHeight; } }
 // 底部栏变高(停止后出现「存入声纹库」「转成文件会话」等)时字幕区变矮:跟随中就重新滚到底,别让最新一句被挡住
-new ResizeObserver(() => scrollEnd()).observe(document.querySelector("footer")!);
+new ResizeObserver(() => scrollNow()).observe(document.querySelector("footer")!); // 回调在排版之后、绘制之前:直接滚,不拖到下一帧
 $("#log").addEventListener("scroll", () => {
   const m = $("#log");
   const atEnd = m.scrollHeight - m.scrollTop - m.clientHeight < 40;
@@ -353,7 +357,7 @@ $("#log").addEventListener("scroll", () => {
 let userScrolled = false;
 $("#log").addEventListener("touchstart", () => (userScrolled = true), { passive: true });
 $("#log").addEventListener("wheel", () => (userScrolled = true), { passive: true });
-function setFollow(v: boolean): void { follow = v; const b = $("#follow"); b.textContent = b.title = t(v ? "live.follow" : "live.unfollow"); /* 窄屏只剩图标,title 当说明 */ b.classList.toggle("off", !v); if (v) { userScrolled = false; scrollEnd(); } }
+function setFollow(v: boolean): void { follow = v; const b = $("#follow"); b.textContent = b.title = t(v ? "live.follow" : "live.unfollow"); /* 窄屏只剩图标,title 当说明 */ b.classList.toggle("off", !v); if (v) { userScrolled = false; scrollNow(); } }
 $("#follow").onclick = () => setFollow(!follow);
 
 // ---------- 翻译(OpenAI Chat Completions) ----------
@@ -596,39 +600,33 @@ function setStatus(key: string, kind?: string, extra = ""): void { statusKey = k
 
 // ---------- 麦克风 → 24 kHz PCM16 ----------
 let stream: MediaStream | null = null, actx: AudioContext | null = null, tap: AudioWorkletNode | null = null, wakeLock: WakeLockSentinel | null = null;
-let rs: Resampler | null = null, agc = new Agc();
-// 数字增益:离声源远、收音小声时放大(见 audio.ts);信息栏上的倍数每秒最多刷新一次
-function applyGain(x: Float32Array): Float32Array {
-  x = agc.apply(x, cfg.gain, cfg.maxGain, cfg.agcTarget);
-  if (x.length && state.running && !micBroken) showLatThrottled();
-  return x;
-}
+// agc 只是 worklet 里 AGC 状态的镜像:信息栏显示倍数,重开麦克风时传回去接着用;停止时清零
+let agc = new Agc();
+const gainCfg = (): GainCfg => ({ gain: cfg.gain, maxGain: cfg.maxGain, agcTarget: cfg.agcTarget });
+const sendGain = () => { if (tap) tap.port.postMessage(gainCfg()); }; // 收音中改增益:worklet 里的 AGC 马上用新值
 // 信号格:放大后的音量分 5 格,只在格数变化时改 DOM
 function setSignal(v: number): void {
   const n = sigStep(v), s = $("#signal");
   if (s.dataset.level !== String(n)) s.dataset.level = String(n);
 }
 let lastSampleAt = 0, wsSending = false; // wsSending:当前连接已经开始送音频(connAt 已记下)
-function onSamples(input: Float32Array): void {
-  if (!actx) return; // 停止后 worklet 可能还有一条消息在路上
+/** worklet 每 100 ms 送来一块(已重采样、放大、转成 PCM16) */
+function onBlock(b: Block): void {
   lastSampleAt = performance.now(); lastSampleWall = Date.now();
   if (gapFrom && !micProblem()) endGap(); // 静音的音轨也可能送全零的帧:音轨恢复了才算接上
-  let x = rs!.resample(input);
-  x = applyGain(x);
-  let rms = 0; for (let i = 0; i < x.length; i++) rms += x[i] * x[i];
-  setSignal(Math.sqrt(rms / (x.length || 1)) * 4);
-  for (const pcm of rs!.chunk(x)) {
-    const open = !!state.ws && state.ws.readyState === 1;
-    if (open && !wsSending) { wsSending = true; liveAudio.begin(); } // 服务端的 audio_*_ms 从这一块算起
-    liveAudio.push(pcm); // 不管连没连上都进缓冲,时钟不断
-    if (open) { const ws = state.ws!; checkBacklog(ws, api.sendAudio(ws, pcm)); addAsrCost(CHUNK / 24000); }
-  }
+  agc.agcGain = b.gain; agc.agcLevel = b.level;
+  if (state.running && !micBroken) showLatThrottled(); // 信息栏上的倍数每秒最多刷新一次
+  setSignal(b.rms * 4);
+  const pcm = b.pcm, open = !!state.ws && state.ws.readyState === 1;
+  if (open && !wsSending) { wsSending = true; liveAudio.begin(); } // 服务端的 audio_*_ms 从这一块算起
+  liveAudio.push(pcm); // 不管连没连上都进缓冲,时钟不断
+  if (open) { const ws = state.ws!; checkBacklog(ws, api.sendAudio(ws, pcm)); addAsrCost(CHUNK / 24000); }
 }
 async function startMic() {
   // iOS Safari:AudioContext 要在点击的同步阶段建好并 resume(await 之后就不算用户手势了);
   // 也不能指定 24 kHz(和硬件采样率不一致时麦克风只出静音),统一用默认采样率再在 JS 里重采样
   const Ctx: typeof AudioContext = window.AudioContext || (window as any).webkitAudioContext; // 旧版 Safari 只有带前缀的
-  actx = new Ctx(); rs = new Resampler(actx.sampleRate);
+  actx = new Ctx();
   const resumed = actx.resume().catch(() => {});
   const want = { channelCount: 1, ...cfg.mic };
   try { stream = await navigator.mediaDevices.getUserMedia({ audio: cfg.micId ? { ...want, deviceId: { exact: cfg.micId } } : want }); }
@@ -639,11 +637,12 @@ async function startMic() {
   }
   listMics();
   await resumed; actx!.resume().catch(() => {});
-  const code = `class Tap extends AudioWorkletProcessor { process(inputs) { const c = inputs[0] && inputs[0][0]; if (c) this.port.postMessage(c.slice(0)); return true; } } registerProcessor("tap", Tap);`;
-  await actx!.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: "application/javascript" })));
-  const src = actx!.createMediaStreamSource(stream);
-  tap = new AudioWorkletNode(actx!, "tap");
-  tap.port.onmessage = (e) => onSamples(e.data);
+  const ctx = actx!;
+  await ctx.audioWorklet.addModule(workletUrl);
+  const src = ctx.createMediaStreamSource(stream);
+  // 每个音频图一个新节点(重采样从头开始);AGC 接着上次的状态,免得重开麦克风后倍数从 1 重新爬
+  tap = new AudioWorkletNode(ctx, "capture", { processorOptions: { cfg: gainCfg(), agc: { gain: agc.agcGain, level: agc.agcLevel } } });
+  tap.port.onmessage = (e) => { if (actx === ctx) onBlock(e.data); }; // 停止或重开后旧节点可能还有一条消息在路上
   const mute = actx!.createGain(); mute.gain.value = 0;
   src.connect(tap); tap.connect(mute); mute.connect(actx!.destination);
   watchCapture(stream, actx!);
@@ -712,7 +711,7 @@ function stop() {
   recEnd(); // 先结束录音这一段,再停麦克风
   if (stream) stream.getTracks().forEach((x) => x.stop());
   if (actx) actx.close();
-  stream = actx = tap = rs = null; agc = new Agc();
+  stream = actx = tap = null; agc = new Agc();
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   $("#go").textContent = t("live.start"); $("#go").classList.remove("stop");
   setSignal(0); showLat();
@@ -756,7 +755,7 @@ async function restartMic() {
     recEnd(); // 流换了:旧段结束,新流上开新的一段
     if (stream) stream.getTracks().forEach((x) => x.stop());
     if (actx) actx.close().catch(() => {});
-    stream = actx = tap = rs = null;
+    stream = actx = tap = null;
     await startMic();
     lastSampleAt = performance.now();
     recBegin(stream);
@@ -779,7 +778,7 @@ function show(v: View): void {
   document.title = $("#title").textContent;
   if (v === "home") renderSessions();
   if (v === "tpl") renderHome();
-  if (v === "live") { setupFileView(); showEmptyHint(); scrollEnd(); }
+  if (v === "live") { setupFileView(); showEmptyHint(); scrollNow(); }
   if (v !== "live") spkPanel(false);
   if (v === "create") renderCreator();
   store.set("view", v);
@@ -812,7 +811,7 @@ function setLineTime(line: Line, s: number, e: number): void {
 async function loadLineStore() {
   for (const [kv, name] of [[idb, "IndexedDB"], [lsKV, "localStorage"]] as [KV, string][]) {
     const st = new LineStore(kv, storageFailed);
-    try { await st.load(); state.lineStore = st; break; } catch (e) { console.warn(name + " unavailable for subtitles", e); }
+    try { await st.load(store.get("curSession", null)); state.lineStore = st; break; } catch (e) { console.warn(name + " unavailable for subtitles", e); } // 只先读当前会话,其他会话用到时再读
   }
   // 旧版存在 localStorage 的 slines.<id>:合并进新存储,写成功后再删,腾出空间。
   // 迁移后又用旧版记过字幕的话,两边都有,旧版那部分接在后面
@@ -821,6 +820,7 @@ async function loadLineStore() {
     for (const k of Object.keys(localStorage).filter((k) => k.startsWith("jls.slines."))) {
       const id = k.slice("jls.slines.".length);
       let arr = null; try { arr = JSON.parse(localStorage.getItem(k)!); } catch {}
+      await state.lineStore.ensureLoaded(id);
       const cur = state.lineStore.get(id), merged = Array.isArray(arr) ? mergeLegacy(cur, arr) : cur;
       if (merged.length !== cur.length) {
         if (!(await state.lineStore.set(id, merged))) continue;
@@ -855,7 +855,7 @@ async function attachMedia(ss: Session, f: File): Promise<void> {
   state.mediaBlob = f; fileJob.pcm = null; fileJob.sid = null;
   ss.file!.stored = await storeMedia(ss.id, f);
   if (!ss.file!.stored) flash(t("file.noStore"));
-  saveSessions(); useSession(ss.id); show("live");
+  saveSessions(); if (!(await switchSession(ss.id))) return; show("live");
   if (ss.done) spkAuto(ss);
 }
 $("#mediaFile").onchange = async () => {
@@ -1153,7 +1153,9 @@ $("#uiLang").onchange = () => {
 $("#editCurTpl").onclick = () => { $("#settings").hidden = true; openCreator(sessTemplate(state.curSess) || cfg.tpl); };
 ["#showSrc", "#tgtSize"].forEach((s) => $(s).addEventListener("input", applySettings));
 ["#maxGain", "#agcTarget", "#vad", "#silence", "#prefix", "#maxTurn", "#gain"].forEach((s) => $(s).addEventListener("input", applySettings));
-$("#resetAudio").onclick = () => { for (const [id, d] of Object.entries(AUDIO_DEFAULTS)) { const e = $("#" + id); if (e.type === "checkbox") e.checked = d; else e.value = d; } applySettings(); };
+// 不放进 applySettings:启动时它比 tap 的声明先跑
+["#maxGain", "#agcTarget", "#gain"].forEach((s) => $(s).addEventListener("input", sendGain));
+$("#resetAudio").onclick = () => { for (const [id, d] of Object.entries(AUDIO_DEFAULTS)) { const e = $("#" + id); if (e.type === "checkbox") e.checked = d; else e.value = d; } applySettings(); sendGain(); };
 
 function transcriptText() {
   return lines.filter((l) => l.src || l.tgt).map((l) => `[${l.ms != null ? fmtClock(l.ms) : l.t.toTimeString().slice(0, 8)}] ${l.ms != null ? "" : liveSpkPrefix(l)}${l.tgt}\n           ${l.src}`).join("\n");
@@ -1198,7 +1200,7 @@ $("#recap").onclick = async (e: MouseEvent) => {
 // init* 必须在下面第一个 await 之前调用:在那之前模块代码同步执行,点击等事件回调插不进来,不会用到还没注入依赖的模块
 initSessions({ AUDIO_DEFAULTS, blankTemplate, allTemplates, getTemplate, loadSettings, stop, fileJob, filePause, flushLines, restoreLines, liveSpkSession, loadMemo, spkPanel, history, queue, sessionConfig, bumpGen, show });
 // 录音转文件会话:同一模板、同样的语言
-initRecord({ saveSessions, getStream: () => stream, audioNow: () => liveAudio.now(), openSession: (id) => { useSession(id); show("live"); }, toFileSession: async (live, f) => { const ss = newFileSession(live.tplId, f, { source: live.source, target: live.target, fromLive: live.id }); await attachMedia(ss, f); return ss; } });
+initRecord({ saveSessions, getStream: () => stream, audioNow: () => liveAudio.now(), openSession: (id) => void switchSession(id).then((ok) => ok && show("live")), toFileSession: async (live, f) => { const ss = newFileSession(live.tplId, f, { source: live.source, target: live.target, fromLive: live.id }); await attachMedia(ss, f); return ss; } });
 initTranslate({ queue, history, sessKey, curGen, renderLine, addMtCost, lat, mtHist, diag, showLat });
 // 旧版(单一节目,subs.html)的字幕记录复制到内置模板下。旧版页面和这里同源、共用存储,所以只复制不删除
 if (store.get("lines", null) && !store.get("lines.hoooope-2026", null)) store.set("lines.hoooope-2026", store.get("lines", null));
@@ -1237,6 +1239,6 @@ show(["home", "tpl", "live", "create"].includes(store.get("view", "")) ? store.g
 window.addEventListener("beforeunload", (e) => { if (state.running) { e.preventDefault(); e.returnValue = ""; } });
 // 切到后台 / 关页面前把防抖中的字幕写掉(iOS 回收后台标签页时不一定有 beforeunload)
 window.addEventListener("pagehide", () => { flushLines(); cost.flush(); });
-document.addEventListener("visibilitychange", () => { if (document.hidden) { flushLines(); cost.flush(); } });
+document.addEventListener("visibilitychange", () => { if (document.hidden) { flushLines(); cost.flush(); } else if (scrollRaf) scrollNow(); });
 // 给端到端测试用的观察口(模块作用域里的状态外面看不到)
 Object.assign(window, { __t: { get lines() { return lines; }, flush: () => (flushLines(), lastWrite), get spk() { return state.spk; }, liveAudio, concatAudio, spkEngine, lspk: liveSpkDebug, liveSpk, transcriptText, setPickFor: (v: typeof pickFor) => (pickFor = v), subtitleFile, fileConfig, sessionConfig, makeRecap } });
