@@ -13,7 +13,7 @@ export interface Draft { name: string; source: string; target: string; descripti
 /** 对话里的一条:note 是界面提示,不发给 GPT */
 export interface CreatorMsg { role: "user" | "ai" | "note"; text: string; files?: string[] }
 /** scope:保存到服务器还是只存本机(内置模板的修改只存本机) */
-export interface Creator { editId: string | null; draft: Draft | null; msgs: CreatorMsg[]; scope?: "server" | "local"; builtin?: boolean; pending?: { id: string; model: string; startedAt: number } }
+export interface Creator { editId: string | null; draft: Draft | null; msgs: CreatorMsg[]; scope?: "server" | "local"; pending?: { id: string; model: string; startedAt: number } }
 
 /** 留在 main.ts(模板、会话、设置、费用)的函数,启动时注入 */
 export interface CreatorDeps {
@@ -35,7 +35,7 @@ function blankDraft(): Draft { return { name: "", source: "ja", target: getUiLan
 /** 打开创建页:tp 为 null 时新建,否则编辑该模板(从模板列表和设置面板调用) */
 export function openCreator(tp: Template | null): void {
   const d = tp ? { name: tp.name, source: tp.source, target: tp.target, description: tp.description || "", style: tp.style || "", asrPrompt: tp.asrPrompt || "", spkNotes: tp.spkNotes || "", glossary: tp.glossary || "" } : blankDraft();
-  creator = { editId: tp ? tp.id : null, scope: tp ? (tp.builtin ? "local" : tp.scope || "local") : "server", builtin: !!(tp && tp.builtin), draft: d, msgs: [{ role: "note", text: tp ? t("create.welcomeEdit", { name: tp.name }) : t("create.welcome") }] };
+  creator = { editId: tp ? tp.id : null, scope: tp ? tp.scope || "local" : "server", draft: d, msgs: [{ role: "note", text: tp ? t("create.welcomeEdit", { name: tp.name }) : t("create.welcome") }] };
   creatorBusy = false;
   attachments = []; renderAttachments();
   saveCreator(); glossTextMode = false; setTab("chat"); deps.show("create");
@@ -67,7 +67,7 @@ function renderChat() {
 function renderDraft() {
   const d = creator.draft!;
   $("#dName").value = d.name; $("#dSource").value = d.source; $("#dTarget").value = d.target;
-  $("#dServer").checked = creatorScope() === "server"; $("#dServerBox").hidden = !!creator.builtin || !api.caps.serverTemplates; // 部署没有服务器模板时全存本机
+  $("#dServer").checked = creatorScope() === "server"; $("#dServerBox").hidden = !api.caps.serverTemplates; // 部署没有服务器模板时全存本机
   $("#dDesc").value = d.description; $("#dStyle").value = d.style; $("#dAsr").value = d.asrPrompt; $("#dSpkNotes").value = d.spkNotes || ""; $("#dGlossText").value = d.glossary;
   renderGlossTable();
 }
