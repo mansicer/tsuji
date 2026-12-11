@@ -14,7 +14,7 @@ import { fmtBytes, recPrefix } from "./live-record";
 export interface SessionDeps {
   /** 收音参数默认值(main.ts 的 AUDIO_DEFAULTS),用来算 SESSION_KEYS */
   AUDIO_DEFAULTS: Record<string, unknown>;
-  builtins: () => Template[];
+  blankTemplate: () => Template;
   allTemplates: () => Template[];
   getTemplate: (id: string) => Template | undefined;
   /** 设置面板:按当前会话重新填控件并生效 */
@@ -57,7 +57,7 @@ export function sset(k: string, v: unknown): void { const o = sessSettings(); if
 export function sessTemplate(ss: Session | null): Template | null | undefined { return ss && d.getTemplate(ss.tplId); }
 function fmtWhen(ms: number): string { return new Date(ms).toLocaleString(getUiLang() === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }); }
 export function newSession(tplId: string): Session {
-  const tp = d.getTemplate(tplId) || d.builtins()[0], now = Date.now();
+  const tp = d.getTemplate(tplId) || d.blankTemplate(), now = Date.now();
   const ss: Session = { id: "s" + now.toString(36) + Math.random().toString(36).slice(2, 6), name: tp.name + " · " + fmtWhen(now), tplId: tp.id, source: tp.source, target: tp.target,
     settings: { ...(state.curSess ? state.curSess.settings : state.sessDefaults) }, createdAt: now, updatedAt: now, count: 0 };
   state.sessions.push(ss); saveSessions(); useSession(ss.id);
@@ -83,8 +83,8 @@ export function useSession(id: string | null): void {
 }
 // 会话引用模板:模板改了(补词表等)这里重新取;语言用会话自己的
 export function refreshTemplate(): void {
-  // general 是内置的空白模板,一定在
-  const tp = sessTemplate(state.curSess) || d.builtins().find((x) => x.id === "general")!;
+  // 模板被删掉的会话退回空模板,语言仍用会话自己的
+  const tp = sessTemplate(state.curSess) || d.blankTemplate();
   cfg.tpl = state.curSess ? { ...tp, source: state.curSess.source, target: state.curSess.target } : tp;
   cfg.glossary = parseGlossary(tp.glossary);
   $("#srcLang").value = cfg.tpl.source; $("#tgtLang").value = cfg.tpl.target;
