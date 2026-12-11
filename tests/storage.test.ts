@@ -110,6 +110,23 @@ describe("lsKV", () => {
     expect(ls.data.has("jls.lines:s1")).toBe(false);
     expect(await lsKV.entries("lines:")).toEqual([["lines:s2", { a: 2 }]]);
   });
+
+  it("batch writes then deletes, and undoes its writes when storage fills up halfway", async () => {
+    const ls = memLS(); vi.stubGlobal("localStorage", ls);
+    const { lsKV } = await fresh();
+    await lsKV.put("lines:s1", [{ id: 1 }]);
+    await lsKV.put("lb:s1:0000", [{ id: 0 }]);
+    await lsKV.batch([["lb:s1:0000", [{ id: 1 }]], ["lb:s1:0001", [{ id: 2 }]]], ["lines:s1"]);
+    expect(await lsKV.entries("lb:s1:")).toEqual([["lb:s1:0000", [{ id: 1 }]], ["lb:s1:0001", [{ id: 2 }]]]);
+    expect(ls.data.has("jls.lines:s1")).toBe(false);
+    await lsKV.put("lines:s2", [{ id: 9 }]);
+    const set = ls.setItem; let n = 0;
+    ls.setItem = (k: string, v: string) => { if (++n === 2) throw new DOMException("full", "QuotaExceededError"); set(k, v); };
+    await expect(lsKV.batch([["lb:s1:0000", [{ id: 5 }]], ["lb:s1:0002", [{ id: 6 }]]], ["lines:s2"])).rejects.toMatchObject({ name: "QuotaExceededError" });
+    ls.setItem = set;
+    expect(await lsKV.entries("lb:s1:")).toEqual([["lb:s1:0000", [{ id: 1 }]], ["lb:s1:0001", [{ id: 2 }]]]);
+    expect(ls.data.has("jls.lines:s2")).toBe(true);
+  });
 });
 
 describe("noKV", () => {
@@ -118,5 +135,7 @@ describe("noKV", () => {
     expect(await noKV.entries("lines:")).toEqual([]);
     await expect(noKV.put("k", 1)).rejects.toMatchObject({ name: "SecurityError" });
     await expect(noKV.del("k")).resolves.toBeUndefined();
+    await expect(noKV.batch([["k", 1]], [])).rejects.toMatchObject({ name: "SecurityError" });
+    await expect(noKV.batch([], ["k"])).resolves.toBeUndefined();
   });
 });

@@ -1,6 +1,6 @@
 // 文件会话:浏览器里用 ffmpeg.wasm 提取音轨 → 假识别 → 翻译;处理完再「重新处理」要清掉上一遍的字幕和翻译记忆
 import type { Page } from "@playwright/test";
-import { test, expect, openApp, reload, translated, lines, idbKeys } from "./fixtures";
+import { test, expect, openApp, reload, translated, lines, lineKeys } from "./fixtures";
 
 /** 2 秒 24 kHz 单声道 440 Hz 正弦波 WAV */
 function wav(seconds = 2, rate = 24000) {
@@ -36,7 +36,7 @@ test("processing a file again replaces the previous pass", async ({ page }) => {
   await page.click("#go");
   await processOnce(page, 1, "一回目");
   expect(await lines(page)).toEqual([["一回目", "T:一回目"]]);
-  expect(await idbKeys(page)).toContain("lines:" + id);
+  expect(await lineKeys(page, id)).toEqual(["lb:" + id + ":0000"]);
 
   await page.click("#go"); await page.click("#go"); // 重新处理要点两次确认
   expect(await lines(page)).toEqual([]);

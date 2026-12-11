@@ -69,7 +69,10 @@ export async function pumpTranslate(): Promise<void> {
     if (curGen(key) !== gen) return; // 翻译途中这个会话被清空、重新处理或删除了
     if (ss !== state.curSess || !lines.includes(batch[0])) { // 翻译途中切走了会话:结果写回原会话,别混进当前会话的上下文
       if (ss) setMemo(applyMemo(getMemo(ss), out.memory), ss);
-      if (ss !== state.curSess) { state.lineStore.set(key, patchTranslations(state.lineStore.get(key), items)); return; }
+      if (ss !== state.curSess) { // 那个会话没读进来的话先读,再改了写回(读失败、读的途中会话被删或清空就不写)
+        if (await state.lineStore.ensureLoaded(key).then(() => curGen(key) === gen, () => false)) state.lineStore.set(key, patchTranslations(state.lineStore.get(key), items));
+        return;
+      }
       const byId = new Map(items.map((it) => [it.id, it])); // 又切回来了:页面上的行是从存储重建的,按 id 对上
       for (const l of lines) { const it = byId.get(l.id); if (it) { l.src = it.src.trim(); l.tgt = it.tgt.trim(); renderLine(l); if (l.src) history.push(l); } }
       return;
