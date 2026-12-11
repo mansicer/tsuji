@@ -24,7 +24,7 @@ export interface Template {
 /** 文件会话的原文件信息 */
 export interface SessionFile { name: string; size: number; type: string; duration: number; stored?: boolean }
 
-/** 会话:字幕存在 IndexedDB 的 lines:<id>;settings 只存和默认值不同的项 */
+/** 会话:字幕存在 IndexedDB 的 lb:<id>:<块号>(见 linestore.ts);settings 只存和默认值不同的项 */
 export interface Session {
   id: string; name: string; tplId: string; source: string; target: string;
   settings: Record<string, string>;

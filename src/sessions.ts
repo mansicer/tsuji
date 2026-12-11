@@ -3,7 +3,7 @@ import { state, cfg, lines } from "./state";
 import type { Session, Template, View } from "./state";
 import { $, el, download } from "./dom";
 import { getUiLang, t, srcName, tgtName } from "./i18n";
-import { store, idb } from "./storage";
+import { store, idb, storageFailed } from "./storage";
 import { parseGlossary } from "./glossary";
 import { fmtClock } from "./subtitle";
 import { updateAsr } from "./api";
@@ -44,7 +44,7 @@ export function initSessions(deps: SessionDeps): void {
 }
 
 // ---------- 会话 ----------
-// 会话 = {id, name, tplId, source, target, settings, createdAt, updatedAt, count};字幕存在 IndexedDB 的 lines:<id>
+// 会话 = {id, name, tplId, source, target, settings, createdAt, updatedAt, count};字幕存在 IndexedDB 的 lb:<id>:<块号>(见 linestore.ts)
 // settings 只存和默认值不同的项;没有会话时这些项存在 sessDefaults,作为新会话的初始值
 export function saveSessions(): void { clearTimeout(sessTimer); sessTimer = undefined; store.set("sessions", JSON.stringify(state.sessions)); }
 // 字幕保存时顺带改的条数和更新时间:每次都要 JSON 整个会话列表,所以最多 30 秒写一次;flushLines 里 flushSessions 立刻写
@@ -81,6 +81,11 @@ export function useSession(id: string | null): void {
     d.loadMemo();
   }
 }
+// 切到已有的会话:启动时只读了当前会话的字幕,先读进来再切;读不出来就不切,免得之后的保存拿空白盖掉旧字幕。已读过的同步切换
+export async function switchSession(id: string | null): Promise<boolean> {
+  if (id && !state.lineStore.loaded(id)) try { await state.lineStore.ensureLoaded(id); } catch (e) { storageFailed(e); return false; }
+  useSession(id); return true;
+}
 // 会话引用模板:模板改了(补词表等)这里重新取;语言用会话自己的
 export function refreshTemplate(): void {
   // general 是内置的空白模板,一定在
@@ -98,7 +103,7 @@ function deleteSession(id: string): void {
   state.sessions = state.sessions.filter((x) => x.id !== id);
   for (const x of state.sessions) if (x.recSession === id) delete x.recSession; // 录音转出的文件会话删了:实时会话可以再转
   saveSessions(); state.lineStore.set(id, null); store.set("smemo." + id, null); idb.del(id).catch(() => {}); idb.del("spk:" + id).catch(() => {}); idb.del("lspk:" + id).catch(() => {}); idb.delPrefix(recPrefix(id)).catch(() => {});
-  if (state.curSess && state.curSess.id === id) useSession(state.sessions.length ? [...state.sessions].sort((a, b) => b.updatedAt - a.updatedAt)[0].id : null);
+  if (state.curSess && state.curSess.id === id) void switchSession(state.sessions.length ? [...state.sessions].sort((a, b) => b.updatedAt - a.updatedAt)[0].id : null).then((ok) => { if (!ok) useSession(null); if (state.view === "home") renderSessions(); });
 }
 // 旧版数据(字幕按模板存、设置全局存)升级成会话:每个有字幕的模板一个会话,当前设置带进去。只复制,不删旧数据
 export function migrateToSessions(): void {
@@ -152,9 +157,9 @@ export function renderSessions(): void {
       el("div", { className: "meta", textContent: t("sess.meta", { tpl: tp ? tp.name : t("sess.tplMissing"), src: srcName(ss.source), tgt: tgtName(ss.target) }) }),
       el("div", { className: "when", textContent: t("sess.when", { time: fmtWhen(ss.updatedAt), n: ss.count || 0 }) + (ss.kind === "file" && ss.file && ss.file.duration ? " · " + fmtClock(ss.file.duration) : "") + (ss.rec && ss.rec.bytes ? " · " + t("sess.recSize", { size: fmtBytes(ss.rec.bytes) }) : "") }),
       el("div", { className: "btns" },
-        btn("sess.continue", () => { useSession(ss.id); d.show("live"); }, true, "play"),
+        btn("sess.continue", () => void switchSession(ss.id).then((ok) => ok && d.show("live")), true, "play"),
         btn("sess.rename", rename, false, "edit"),
-        btn("sess.export", () => (d.flushLines(), download(fileName(ss.name) + ".txt", sessTranscript(state.lineStore.get(ss.id)))), false, "download"),
+        btn("sess.export", () => { d.flushLines(); state.lineStore.ensureLoaded(ss.id).then(() => download(fileName(ss.name) + ".txt", sessTranscript(state.lineStore.get(ss.id))), storageFailed); }, false, "download"),
         del)));
   }
 }

@@ -17,7 +17,7 @@ import type { KV } from "./linestore";
 import type { Usage } from "./cost";
 import type { ExtractCallbacks } from "./media";
 import { $, el, flash, flashBtn, download } from "./dom";
-import { initSessions, saveSessions, saveSessionsSoon, flushSessions, sget, sset, sessTemplate, newSession, useSession, refreshTemplate, migrateToSessions, fileName, renderSessions } from "./sessions";
+import { initSessions, saveSessions, saveSessionsSoon, flushSessions, sget, sset, sessTemplate, newSession, useSession, switchSession, refreshTemplate, migrateToSessions, fileName, renderSessions } from "./sessions";
 import { initTranslate, pumpTranslate, loadMemo, setMemo, tplText } from "./translate";
 import { creator, openCreator, renderCreator, initCreator } from "./creator";
 import { liveAudio, lineAudio, PAUSE } from "./live-audio";
@@ -271,7 +271,7 @@ function addLine(id: number, raw: string): Line {
   return line;
 }
 // 字幕存到本地(按会话分开,见 linestore.ts):刷新、误触下拉刷新、iOS 回收标签页之后打开还在。
-// 每次都整个数组写 IndexedDB,一句要触发 2-3 次,所以防抖 5 秒;停止、切会话、导出、页面隐藏或关闭时 flushLines 立刻写
+// 一句要触发 2-3 次,防抖 1 秒;存储按 100 行一块只写变了的块(通常只有最后一块)。停止、切会话、导出、页面隐藏或关闭时 flushLines 立刻写
 let saveLinesTimer: ReturnType<typeof setTimeout> | undefined, pendingSave: (() => void) | null = null, lastWrite: Promise<unknown> = Promise.resolve();
 function saveLines() {
   clearTimeout(saveLinesTimer);
@@ -282,7 +282,7 @@ function saveLines() {
     lastWrite = state.lineStore.set(key, lines.map((l) => ({ id: l.id, raw: l.raw, src: l.src, tgt: l.tgt, t: l.t.getTime(), done: l.done, ...(l.ms != null ? { s: l.ms, e: l.endMs } : {}), ...(l.aStart != null ? { as: l.aStart, ae: l.aEnd } : {}), ...(l.spk != null ? { k: l.spk, kc: l.spc, ...(l.spkBy ? { kb: l.spkBy } : {}) } : {}), ...(l.lspk ? { lg: l.lspk.g, ln: l.lspk.name, ls: l.lspk.src, lc: l.lspk.conf } : {}) })));
     if (ss) { ss.count = lines.length; ss.updatedAt = Date.now(); saveSessionsSoon(); }
   };
-  saveLinesTimer = setTimeout(pendingSave, 5000);
+  saveLinesTimer = setTimeout(pendingSave, 1000);
 }
 /** 切换会话、关页面前:把还在防抖里的保存立刻写掉(lines 马上要被清空) */
 function flushLines() { clearTimeout(saveLinesTimer); if (pendingSave) pendingSave(); flushSessions(); liveSpkFlush(); }
@@ -344,9 +344,12 @@ function renderLine(line: Line, merge = true): void {
   line.el.querySelector(".src")!.textContent = breakLong(line.src);
   scrollEnd();
 }
-function scrollEnd() { if (follow) { const m = $("#log"); m.scrollTop = m.scrollHeight; } }
+// 一句要调 2-3 次,每次读 scrollHeight 都强制同步排版:合并到下一帧只做一次(恢复会话时几百行也只排一次)。后台时 rAF 不跑,回到前台 scrollNow 立刻补上
+let scrollRaf = 0;
+function scrollEnd() { if (follow && !scrollRaf) scrollRaf = requestAnimationFrame(scrollNow); }
+function scrollNow() { cancelAnimationFrame(scrollRaf); scrollRaf = 0; if (follow) { const m = $("#log"); m.scrollTop = m.scrollHeight; } }
 // 底部栏变高(停止后出现「存入声纹库」「转成文件会话」等)时字幕区变矮:跟随中就重新滚到底,别让最新一句被挡住
-new ResizeObserver(() => scrollEnd()).observe(document.querySelector("footer")!);
+new ResizeObserver(() => scrollNow()).observe(document.querySelector("footer")!); // 回调在排版之后、绘制之前:直接滚,不拖到下一帧
 $("#log").addEventListener("scroll", () => {
   const m = $("#log");
   const atEnd = m.scrollHeight - m.scrollTop - m.clientHeight < 40;
@@ -355,7 +358,7 @@ $("#log").addEventListener("scroll", () => {
 let userScrolled = false;
 $("#log").addEventListener("touchstart", () => (userScrolled = true), { passive: true });
 $("#log").addEventListener("wheel", () => (userScrolled = true), { passive: true });
-function setFollow(v: boolean): void { follow = v; const b = $("#follow"); b.textContent = b.title = t(v ? "live.follow" : "live.unfollow"); /* 窄屏只剩图标,title 当说明 */ b.classList.toggle("off", !v); if (v) { userScrolled = false; scrollEnd(); } }
+function setFollow(v: boolean): void { follow = v; const b = $("#follow"); b.textContent = b.title = t(v ? "live.follow" : "live.unfollow"); /* 窄屏只剩图标,title 当说明 */ b.classList.toggle("off", !v); if (v) { userScrolled = false; scrollNow(); } }
 $("#follow").onclick = () => setFollow(!follow);
 
 // ---------- 翻译(OpenAI Chat Completions) ----------
@@ -776,7 +779,7 @@ function show(v: View): void {
   document.title = $("#title").textContent;
   if (v === "home") renderSessions();
   if (v === "tpl") renderHome();
-  if (v === "live") { setupFileView(); showEmptyHint(); scrollEnd(); }
+  if (v === "live") { setupFileView(); showEmptyHint(); scrollNow(); }
   if (v !== "live") spkPanel(false);
   if (v === "create") renderCreator();
   store.set("view", v);
@@ -809,7 +812,7 @@ function setLineTime(line: Line, s: number, e: number): void {
 async function loadLineStore() {
   for (const [kv, name] of [[idb, "IndexedDB"], [lsKV, "localStorage"]] as [KV, string][]) {
     const st = new LineStore(kv, storageFailed);
-    try { await st.load(); state.lineStore = st; break; } catch (e) { console.warn(name + " unavailable for subtitles", e); }
+    try { await st.load(store.get("curSession", null)); state.lineStore = st; break; } catch (e) { console.warn(name + " unavailable for subtitles", e); } // 只先读当前会话,其他会话用到时再读
   }
   // 旧版存在 localStorage 的 slines.<id>:合并进新存储,写成功后再删,腾出空间。
   // 迁移后又用旧版记过字幕的话,两边都有,旧版那部分接在后面
@@ -818,6 +821,7 @@ async function loadLineStore() {
     for (const k of Object.keys(localStorage).filter((k) => k.startsWith("jls.slines."))) {
       const id = k.slice("jls.slines.".length);
       let arr = null; try { arr = JSON.parse(localStorage.getItem(k)!); } catch {}
+      await state.lineStore.ensureLoaded(id);
       const cur = state.lineStore.get(id), merged = Array.isArray(arr) ? mergeLegacy(cur, arr) : cur;
       if (merged.length !== cur.length) {
         if (!(await state.lineStore.set(id, merged))) continue;
@@ -852,7 +856,7 @@ async function attachMedia(ss: Session, f: File): Promise<void> {
   state.mediaBlob = f; fileJob.pcm = null; fileJob.sid = null;
   ss.file!.stored = await storeMedia(ss.id, f);
   if (!ss.file!.stored) flash(t("file.noStore"));
-  saveSessions(); useSession(ss.id); show("live");
+  saveSessions(); if (!(await switchSession(ss.id))) return; show("live");
   if (ss.done) spkAuto(ss);
 }
 $("#mediaFile").onchange = async () => {
@@ -1198,7 +1202,7 @@ $("#recap").onclick = async (e: MouseEvent) => {
 // init* 必须在下面第一个 await 之前调用:在那之前模块代码同步执行,点击等事件回调插不进来,不会用到还没注入依赖的模块
 initSessions({ AUDIO_DEFAULTS, builtins, allTemplates, getTemplate, loadSettings, stop, fileJob, filePause, flushLines, restoreLines, liveSpkSession, loadMemo, spkPanel, history, queue, sessionConfig, bumpGen, show });
 // 录音转文件会话:同一模板、同样的语言
-initRecord({ saveSessions, getStream: () => stream, audioNow: () => liveAudio.now(), openSession: (id) => { useSession(id); show("live"); }, toFileSession: async (live, f) => { const ss = newFileSession(live.tplId, f, { source: live.source, target: live.target, fromLive: live.id }); await attachMedia(ss, f); return ss; } });
+initRecord({ saveSessions, getStream: () => stream, audioNow: () => liveAudio.now(), openSession: (id) => void switchSession(id).then((ok) => ok && show("live")), toFileSession: async (live, f) => { const ss = newFileSession(live.tplId, f, { source: live.source, target: live.target, fromLive: live.id }); await attachMedia(ss, f); return ss; } });
 initTranslate({ queue, history, sessKey, curGen, renderLine, addMtCost, lat, mtHist, diag, showLat });
 // 旧版(单一节目,subs.html)的字幕记录复制到内置模板下。旧版页面和这里同源、共用存储,所以只复制不删除
 if (store.get("lines", null) && !store.get("lines.hoooope-2026", null)) store.set("lines.hoooope-2026", store.get("lines", null));
@@ -1237,6 +1241,6 @@ show(["home", "tpl", "live", "create"].includes(store.get("view", "")) ? store.g
 window.addEventListener("beforeunload", (e) => { if (state.running) { e.preventDefault(); e.returnValue = ""; } });
 // 切到后台 / 关页面前把防抖中的字幕写掉(iOS 回收后台标签页时不一定有 beforeunload)
 window.addEventListener("pagehide", () => { flushLines(); cost.flush(); });
-document.addEventListener("visibilitychange", () => { if (document.hidden) { flushLines(); cost.flush(); } });
+document.addEventListener("visibilitychange", () => { if (document.hidden) { flushLines(); cost.flush(); } else if (scrollRaf) scrollNow(); });
 // 给端到端测试用的观察口(模块作用域里的状态外面看不到)
 Object.assign(window, { __t: { get lines() { return lines; }, flush: () => (flushLines(), lastWrite), get spk() { return state.spk; }, liveAudio, concatAudio, spkEngine, lspk: liveSpkDebug, liveSpk, transcriptText, setPickFor: (v: typeof pickFor) => (pickFor = v), subtitleFile, fileConfig, sessionConfig, makeRecap } });

@@ -110,7 +110,7 @@ export async function openApp(page: Page, before?: () => void) {
 }
 
 export async function reload(page: Page) {
-  // 字幕防抖 5 秒才写;关页面时的 flush 赶不上卸载(IndexedDB 写到一半会被中止),先写完再刷新,和真人隔一会儿再刷新一样
+  // 字幕防抖 1 秒才写;关页面时的 flush 赶不上卸载(IndexedDB 写到一半会被中止),先写完再刷新,和真人隔一会儿再刷新一样
   await page.evaluate(() => window.__t.flush());
   await page.reload();
   await page.waitForFunction(() => window.__t);
@@ -126,7 +126,7 @@ export async function start(page: Page) {
 export const say = (page: Page, text: string) =>
   page.evaluate((x) => window.__ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: x, transcript: x }), text);
 
-/** 等第 n 个翻译请求返回,再多等一会儿让页面更新完(字幕的保存防抖 5 秒,要看存储就 reload 或停止) */
+/** 等第 n 个翻译请求返回,再多等一会儿让页面更新完(字幕的保存防抖 1 秒,要看存储就 reload、停止或 __t.flush) */
 export async function translated(page: Page, n: number) {
   await page.waitForFunction((k) => window.__done >= k, n);
   await page.waitForTimeout(800);
@@ -138,6 +138,8 @@ export const requested = (page: Page, n: number) => page.waitForFunction((k) => 
 export async function openSession(page: Page, name: string) {
   await page.click("#toHome");
   await page.click(`#sessList .card:has(h3:text-is('${name}')) .btn.primary`);
+  // 没读过的会话要先从 IndexedDB 读字幕,切换晚一点点:等进到这个会话的页面
+  await page.waitForFunction((n) => document.body.dataset.view === "live" && document.querySelector("#title")!.textContent === n, name);
 }
 
 /** 删除会话(按钮点两次确认) */
@@ -156,5 +158,18 @@ export const idbKeys = (page: Page) =>
     const q = indexedDB.open("jls", 1);
     q.onsuccess = () => { const g = q.result.transaction("files").objectStore("files").getAllKeys(); g.onsuccess = () => r(g.result as string[]); };
   }));
+
+/** IndexedDB 里某个会话的字幕键:lb:<id>:<块号>(每块 100 行),以及旧格式的 lines:<id> */
+export const lineKeys = async (page: Page, id: string) => (await idbKeys(page)).filter((k) => k.startsWith(`lb:${id}:`) || k === "lines:" + id);
+
+/** IndexedDB 里存的某个会话的字幕,按块拼成整场(没有块才看旧格式) */
+export const storedLines = (page: Page, id: string) =>
+  page.evaluate((id) => new Promise<any[]>((r) => {
+    const q = indexedDB.open("jls", 1);
+    q.onsuccess = () => {
+      const st = q.result.transaction("files").objectStore("files"), g = st.getAll(IDBKeyRange.bound(`lb:${id}:`, `lb:${id}:\uffff`)), o = st.get("lines:" + id);
+      o.onsuccess = () => r(g.result.length ? g.result.flat() : o.result || []);
+    };
+  }), id);
 
 export const lastRequest = (page: Page) => page.evaluate(() => window.__reqs[window.__reqs.length - 1]);

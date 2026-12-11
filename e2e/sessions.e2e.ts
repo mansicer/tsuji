@@ -1,5 +1,5 @@
 // 翻译请求还没回来时切换、清空、删除会话:结果只能落回原会话,已清空或已删除的数据不能被写回来
-import { test, expect, openApp, reload, start, say, translated, requested, openSession, deleteSession, lines, idbKeys, lastRequest } from "./fixtures";
+import { test, expect, openApp, reload, start, say, translated, requested, openSession, deleteSession, lines, lineKeys, lastRequest } from "./fixtures";
 
 test("a late translation stays in its own session", async ({ page }) => {
   await openApp(page);
@@ -37,7 +37,7 @@ test("deleting the current session right after a new line leaves nothing behind"
   await start(page); await say(page, "消える");
   await deleteSession(page, "A");
   await translated(page, 1);
-  expect(await idbKeys(page)).not.toContain("lines:sA");
+  expect(await lineKeys(page, "sA")).toEqual([]);
 });
 
 test("deleting a session while its translation is in flight doesn't rebuild it", async ({ page }) => {
@@ -46,7 +46,7 @@ test("deleting a session while its translation is in flight doesn't rebuild it",
   await requested(page, 1);
   await openSession(page, "B"); await deleteSession(page, "A");
   await translated(page, 1);
-  expect(await idbKeys(page)).not.toContain("lines:sA");
+  expect(await lineKeys(page, "sA")).toEqual([]);
   expect(await page.evaluate(() => localStorage.getItem("jls.smemo.sA"))).toBeNull();
 });
 
@@ -58,5 +58,5 @@ test("clear all while a translation is in flight stays cleared", async ({ page }
   await translated(page, 1);
   expect(await lines(page)).toEqual([]);
   expect(await page.evaluate(() => localStorage.getItem("jls.smemo.sA"))).toBeNull();
-  expect(await idbKeys(page)).not.toContain("lines:sA");
+  expect(await lineKeys(page, "sA")).toEqual([]);
 });
