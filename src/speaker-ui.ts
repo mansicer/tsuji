@@ -4,6 +4,7 @@
 // 声纹存在 IndexedDB「spk:<会话 id>」,改阈值、改名字只重新分组/投票,不用重算
 import { reconcileGroupNames } from "./spk/judge";
 import { judgeSpeakers } from "./api";
+import { errText } from "./errors";
 import type { Basis, JudgeLine } from "./spk/judge";
 import { SPK_DIM, spkResample, spkSegments, spkCluster, spkNorm, spkDot, spkSmooth } from "./spk/core";
 import { loadModel, embed, matchAll, f32b64, b64f32, holdEngine } from "./spk/engine";
@@ -94,7 +95,7 @@ async function spkAnalyze() {
     const old = state.spk && state.spk.sid === ss.id ? state.spk : null;
     state.spk = { sid: ss.id, segs: Float32Array.from(segs.flat()), emb, n, cents: old ? old.cents : null, names: old ? old.names : [] };
     spkRecluster(true); spkSave();
-  } catch (e: any) { console.error(e); spkMsg(t("spk.err", { m: e.message || String(e) })); } // any:catch 到的可能是任何值
+  } catch (e: any) { console.error(e); spkMsg(t("spk.err", { m: errText(e) })); } // any:catch 到的可能是任何值
   finally { release(); spkBusy = false; spkBar(null); if (state.curSess === ss) renderSpk(); }
 }
 // 分组:长片段聚类(最多取最长的 600 段),太小的组(少于 3 段且不到 3%)并进最近的组;组按总时长排序。
@@ -224,7 +225,7 @@ async function spkJudge() {
     const names = reconcileGroupNames(jl, r, SPK_SHARE, state.spk!.groups!.length); // 组名和逐句判定对齐,重名且没句子支持的清空
     state.spk!.llm = { names, lines: [...r.lines].map(([id, v]): [number, string, Basis] => [id, v.who, v.basis]), at: Date.now() };
     spkVote(); spkSave();
-  } catch (e: any) { console.error(e); clearInterval(timer); spkJudging = false; spkMsg(t("spk.err", { m: e.message || String(e) })); renderSpk(false); return; } // any:catch 到的可能是任何值
+  } catch (e: any) { console.error(e); clearInterval(timer); spkJudging = false; spkMsg(t("spk.err", { m: errText(e) })); renderSpk(false); return; } // any:catch 到的可能是任何值
   finally { spkJudging = false; clearInterval(timer); spkBar(null); }
   if (state.curSess === ss) renderSpk();
 }
@@ -306,7 +307,7 @@ export function initSpeaker(deps: SpeakerDeps): void {
   $("#spkSaveVoices").onclick = spkSaveVoices;
   $("#spkClearVoices").onclick = () => {
     const b = $("#spkClearVoices");
-    if (!b.dataset.armed) { b.dataset.armed = "1"; b.textContent = t("spk.clearVoicesSure"); setTimeout(() => { delete b.dataset.armed; b.textContent = t("spk.clearVoices"); }, 3000); return; }
+    if (!b.dataset.armed) { b.dataset.armed = "1"; b.textContent = t("confirm.again"); setTimeout(() => { delete b.dataset.armed; b.textContent = t("spk.clearVoices"); }, 3000); return; }
     delete b.dataset.armed; b.textContent = t("spk.clearVoices");
     const tp = D.getTemplate(cfg.tpl.id); if (tp) { D.putTemplate({ ...tp, voices: {} }); renderSpk(); }
   };

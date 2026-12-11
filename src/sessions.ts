@@ -150,7 +150,7 @@ export function renderSessions(): void {
       inp.onblur = done; h.replaceChildren(inp); inp.focus(); inp.select();
     };
     const del = btn("sess.del", () => {
-      if (!del.dataset.armed) { del.dataset.armed = "1"; del.textContent = t("sess.delSure"); setTimeout(() => { delete del.dataset.armed; del.textContent = t("sess.del"); }, 3000); return; }
+      if (!del.dataset.armed) { del.dataset.armed = "1"; del.textContent = t("confirm.again"); setTimeout(() => { delete del.dataset.armed; del.textContent = t("sess.del"); }, 3000); return; }
       deleteSession(ss.id); renderSessions();
     }, false, "trash");
     list.append(el("div", { className: "card" + (cur ? " current" : "") }, h,

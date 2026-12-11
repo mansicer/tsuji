@@ -6,6 +6,7 @@ import { readResponseStream, partialJsonString } from "./sse";
 import { WEB_SEARCH_PER_CALL, type Usage } from "./cost";
 import { state, cfg, type Template, type View } from "./state";
 import * as api from "./api";
+import { errText } from "./errors";
 import { $, el, flashBtn } from "./dom";
 
 /** 草稿 = 模板里可编辑的字段(没有 id / voices) */
@@ -209,7 +210,7 @@ async function runTurn(opts: {
     if (cancelled()) return;
     console.error(e);
     settled = true; delete creator.pending;
-    creator.msgs.push({ role: "note", text: t("create.err", { m: (e as Error).message }) });
+    creator.msgs.push({ role: "note", text: t("create.err", { m: errText(e) }) });
     if (files.length && !attachments.length) { attachments = files; renderAttachments(); } // 失败时把附件放回去,方便重发
   } finally {
     clearInterval(tick);
@@ -264,7 +265,7 @@ export function initCreator(d: CreatorDeps): void {
   $("#dSaveStart").onclick = () => { const id = saveDraft(); if (id) { deps.newSession(id); deps.show("live"); } };
   $("#dDiscard").onclick = (e: Event) => {
     const b = e.target as HTMLElement;
-    if (!b.dataset.armed) { b.dataset.armed = "1"; flashBtn(b, t("draft.discardSure")); setTimeout(() => delete b.dataset.armed, 2000); return; }
+    if (!b.dataset.armed) { b.dataset.armed = "1"; flashBtn(b, t("confirm.again")); setTimeout(() => delete b.dataset.armed, 2000); return; }
     attachments = []; renderAttachments();
     creatorBusy = false;
     creator = { editId: null, draft: null, msgs: [] }; store.set("creator", null); deps.show("tpl");

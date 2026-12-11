@@ -11,6 +11,7 @@ import type { NameSrc } from "./live-schedule";
 import { state, cfg, lines } from "../state";
 import type { Line, LiveLabel, Template } from "../state";
 import { idb } from "../storage";
+import { errText } from "../errors";
 import { $, el } from "../dom";
 import { t, CJK } from "../i18n";
 import { spkOn, SPK_COLORS } from "../speaker-ui";
@@ -152,7 +153,7 @@ async function pump() {
       if (pcm.length < LIVE_SPK.minDur * 16000) { l.lspk = { g: null, name: null, src: null, conf: 0 }; paintLive(l); note(l); D.saveLines(); continue; }
       const t0 = performance.now();
       let vec: Float32Array;
-      try { vec = await embed(pcm); } catch (e) { console.error(e); errMsg = (e as Error).message || String(e); ui(); continue; }
+      try { vec = await embed(pcm); } catch (e) { console.error(e); errMsg = errText(e); ui(); continue; }
       if (gen !== g0) break;
       perf.embedMs += performance.now() - t0; push20(run.embed, performance.now() - t0);
       const ids = new Set(lines.map((x) => x.id));
@@ -184,7 +185,7 @@ function ensureModel() {
   loading = true; failed = false; loadPct = 0; errMsg = ""; ui();
   loadModel((p) => { loadPct = p; ui(); })
     .then(() => { ready = true; loadFails = 0; engineKind().then((k) => { run.kind = k; stats(); }); pump(); }, (e) => {
-      console.error(e); errMsg = (e as Error).message || String(e); failed = true; queue.length = 0;
+      console.error(e); errMsg = errText(e); failed = true; queue.length = 0;
       // 退避重试几次;都失败就等下次开始收音
       const wait = LOAD_RETRY[loadFails++];
       if (wait != null) retryTimer = setTimeout(() => { if (running) ensureModel(); }, wait);

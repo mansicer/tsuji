@@ -5,6 +5,7 @@ import type { Session, RecInfo } from "./state";
 import { idb, isQuotaError, storageFailed } from "./storage";
 import { $, el, flash } from "./dom";
 import { t } from "./i18n";
+import { errText, UserError } from "./errors";
 import { fmtClock } from "./subtitle";
 import { concatAudio } from "./media";
 
@@ -68,7 +69,7 @@ export function recBegin(stream: MediaStream | null): void {
   const mime = pickMime((m) => MediaRecorder.isTypeSupported(m));
   let r: MediaRecorder;
   try { r = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: REC_BPS }); r.start(REC_SLICE); }
-  catch (e) { console.error(e); ss.rec.on = false; D.saveSessions(); recUi(); flash(t("lrec.fail") + (e as Error).message); return; } // 开关关掉,免得下次收音又悄悄重试
+  catch (e) { console.error(e); ss.rec.on = false; D.saveSessions(); recUi(); flash(t("lrec.fail") + errText(e)); return; } // 开关关掉,免得下次收音又悄悄重试
   const rec = ss.rec, p = rec.parts.length, now = Date.now(), at = D.audioNow ? D.audioNow() : null;
   // 段信息先同步落盘,之后这段的块才写:刷新后不会和旧块撞键
   rec.parts.push({ t0: now, t1: now, ...(at != null ? { at } : {}), mime: r.mimeType || mime, bytes: 0 });
@@ -165,13 +166,13 @@ async function recConvert(): Promise<void> {
     info(t("lrec.reading"));
     await recFlushed(); // 刚停就点:最后一块(最多 10 秒)还在写
     const blobs = partBlobs(ss.rec, await idb.entries(recPrefix(ss.id)));
-    if (!blobs.length) throw new Error(t("lrec.empty"));
+    if (!blobs.length) throw new UserError(t("lrec.empty"));
     const blob = blobs.length === 1 ? blobs[0] : await concatAudio(blobs, recExt(blobs[0].type) === "m4a",
       (p) => info(t("file.loading", { pct: Math.round(p * 100) })), (p) => info(t("lrec.joining", { pct: Math.round(p * 100) })));
     const f = new File([blob], t("lrec.name", { name: ss.name }) + "." + recExt(blob.type), { type: blob.type });
     const fs = await D.toFileSession(ss, f);
     ss.recSession = fs.id; fs.fromLive = ss.id; D.saveSessions();
-  } catch (e) { console.error(e); flash(t("lrec.convFail") + (e as Error).message); }
+  } catch (e) { console.error(e); flash(t("lrec.convFail") + errText(e)); }
   finally { converting = false; $("#recConvert").disabled = false; recUi(); }
 }
 

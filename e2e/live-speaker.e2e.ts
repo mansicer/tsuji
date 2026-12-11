@@ -140,6 +140,7 @@ test.describe.serial("live speaker identification", () => {
     await expect(page.locator("#secSpk")).toBeVisible();
     await expect(page.locator("#lspkHint")).toBeVisible();
     await page.check("#spkOn");
+    await page.check("#showDiag"); // 信息栏的声纹耗时只在诊断信息里显示
     await page.click("#closeSettings");
     await expect(page.locator("body")).not.toHaveClass(/nospk/);
     await page.click("#go");

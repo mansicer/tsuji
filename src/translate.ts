@@ -6,6 +6,7 @@ import { patchTranslations } from "./linestore";
 import { store } from "./storage";
 import { t } from "./i18n";
 import * as api from "./api";
+import { errText } from "./errors";
 import type { Usage } from "./cost";
 import { state, cfg, lines, type Line, type Session } from "./state";
 import { $, el, flash } from "./dom";
@@ -88,7 +89,7 @@ export async function pumpTranslate(): Promise<void> {
     }
   } catch (e: any) { // 可能是 AbortError、网络错误或上面抛的 Error,只读 name / message
     console.error(e);
-    flash(t("flash.mt") + (e.name === "AbortError" ? t("flash.timeout") : e.message)); diag.err++;
+    flash(t("flash.mt") + errText(e)); diag.err++;
     if (ss === state.curSess && curGen(key) === gen && cfg.tpl.id === tplId) for (const l of batch) { l.tgt = ""; l.failed = true; renderLine(l); }
   } finally {
     state.translating = false;
