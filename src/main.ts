@@ -6,7 +6,8 @@ import { parseGlossary } from "./glossary";
 import { fmtClock, subtitleFile } from "./subtitle";
 import { LineStore, mergeLegacy } from "./linestore";
 import { store, storageFailed, setStorageWarn, idb, lsKV } from "./storage";
-import { toBase64, CHUNK, Resampler, Agc, sigStep } from "./audio";
+import { toBase64, CHUNK, Agc, sigStep, type Block, type GainCfg } from "./audio";
+import workletUrl from "./audio-worklet.ts?worker&url";
 import { getUiLang, setUiLang, t, LANGS, TARGETS, srcName, tgtName, CJK } from "./i18n";
 import { extractPcm, splitTimed, concatAudio } from "./media";
 import { asrPrompt, keywords } from "./prompts";
@@ -597,39 +598,33 @@ function setStatus(key: string, kind?: string, extra = ""): void { statusKey = k
 
 // ---------- 麦克风 → 24 kHz PCM16 ----------
 let stream: MediaStream | null = null, actx: AudioContext | null = null, tap: AudioWorkletNode | null = null, wakeLock: WakeLockSentinel | null = null;
-let rs: Resampler | null = null, agc = new Agc();
-// 数字增益:离声源远、收音小声时放大(见 audio.ts);信息栏上的倍数每秒最多刷新一次
-function applyGain(x: Float32Array): Float32Array {
-  x = agc.apply(x, cfg.gain, cfg.maxGain, cfg.agcTarget);
-  if (x.length && state.running && !micBroken) showLatThrottled();
-  return x;
-}
+// agc 只是 worklet 里 AGC 状态的镜像:信息栏显示倍数,重开麦克风时传回去接着用;停止时清零
+let agc = new Agc();
+const gainCfg = (): GainCfg => ({ gain: cfg.gain, maxGain: cfg.maxGain, agcTarget: cfg.agcTarget });
+const sendGain = () => { if (tap) tap.port.postMessage(gainCfg()); }; // 收音中改增益:worklet 里的 AGC 马上用新值
 // 信号格:放大后的音量分 5 格,只在格数变化时改 DOM
 function setSignal(v: number): void {
   const n = sigStep(v), s = $("#signal");
   if (s.dataset.level !== String(n)) s.dataset.level = String(n);
 }
 let lastSampleAt = 0, wsSending = false; // wsSending:当前连接已经开始送音频(connAt 已记下)
-function onSamples(input: Float32Array): void {
-  if (!actx) return; // 停止后 worklet 可能还有一条消息在路上
+/** worklet 每 100 ms 送来一块(已重采样、放大、转成 PCM16) */
+function onBlock(b: Block): void {
   lastSampleAt = performance.now(); lastSampleWall = Date.now();
   if (gapFrom && !micProblem()) endGap(); // 静音的音轨也可能送全零的帧:音轨恢复了才算接上
-  let x = rs!.resample(input);
-  x = applyGain(x);
-  let rms = 0; for (let i = 0; i < x.length; i++) rms += x[i] * x[i];
-  setSignal(Math.sqrt(rms / (x.length || 1)) * 4);
-  for (const pcm of rs!.chunk(x)) {
-    const open = !!state.ws && state.ws.readyState === 1;
-    if (open && !wsSending) { wsSending = true; liveAudio.begin(); } // 服务端的 audio_*_ms 从这一块算起
-    liveAudio.push(pcm); // 不管连没连上都进缓冲,时钟不断
-    if (open) { const ws = state.ws!; checkBacklog(ws, api.sendAudio(ws, pcm)); addAsrCost(CHUNK / 24000); }
-  }
+  agc.agcGain = b.gain; agc.agcLevel = b.level;
+  if (state.running && !micBroken) showLatThrottled(); // 信息栏上的倍数每秒最多刷新一次
+  setSignal(b.rms * 4);
+  const pcm = b.pcm, open = !!state.ws && state.ws.readyState === 1;
+  if (open && !wsSending) { wsSending = true; liveAudio.begin(); } // 服务端的 audio_*_ms 从这一块算起
+  liveAudio.push(pcm); // 不管连没连上都进缓冲,时钟不断
+  if (open) { const ws = state.ws!; checkBacklog(ws, api.sendAudio(ws, pcm)); addAsrCost(CHUNK / 24000); }
 }
 async function startMic() {
   // iOS Safari:AudioContext 要在点击的同步阶段建好并 resume(await 之后就不算用户手势了);
   // 也不能指定 24 kHz(和硬件采样率不一致时麦克风只出静音),统一用默认采样率再在 JS 里重采样
   const Ctx: typeof AudioContext = window.AudioContext || (window as any).webkitAudioContext; // 旧版 Safari 只有带前缀的
-  actx = new Ctx(); rs = new Resampler(actx.sampleRate);
+  actx = new Ctx();
   const resumed = actx.resume().catch(() => {});
   const want = { channelCount: 1, ...cfg.mic };
   try { stream = await navigator.mediaDevices.getUserMedia({ audio: cfg.micId ? { ...want, deviceId: { exact: cfg.micId } } : want }); }
@@ -640,11 +635,12 @@ async function startMic() {
   }
   listMics();
   await resumed; actx!.resume().catch(() => {});
-  const code = `class Tap extends AudioWorkletProcessor { process(inputs) { const c = inputs[0] && inputs[0][0]; if (c) this.port.postMessage(c.slice(0)); return true; } } registerProcessor("tap", Tap);`;
-  await actx!.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: "application/javascript" })));
-  const src = actx!.createMediaStreamSource(stream);
-  tap = new AudioWorkletNode(actx!, "tap");
-  tap.port.onmessage = (e) => onSamples(e.data);
+  const ctx = actx!;
+  await ctx.audioWorklet.addModule(workletUrl);
+  const src = ctx.createMediaStreamSource(stream);
+  // 每个音频图一个新节点(重采样从头开始);AGC 接着上次的状态,免得重开麦克风后倍数从 1 重新爬
+  tap = new AudioWorkletNode(ctx, "capture", { processorOptions: { cfg: gainCfg(), agc: { gain: agc.agcGain, level: agc.agcLevel } } });
+  tap.port.onmessage = (e) => { if (actx === ctx) onBlock(e.data); }; // 停止或重开后旧节点可能还有一条消息在路上
   const mute = actx!.createGain(); mute.gain.value = 0;
   src.connect(tap); tap.connect(mute); mute.connect(actx!.destination);
   watchCapture(stream, actx!);
@@ -713,7 +709,7 @@ function stop() {
   recEnd(); // 先结束录音这一段,再停麦克风
   if (stream) stream.getTracks().forEach((x) => x.stop());
   if (actx) actx.close();
-  stream = actx = tap = rs = null; agc = new Agc();
+  stream = actx = tap = null; agc = new Agc();
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   $("#go").textContent = t("live.start"); $("#go").classList.remove("stop");
   setSignal(0); showLat();
@@ -757,7 +753,7 @@ async function restartMic() {
     recEnd(); // 流换了:旧段结束,新流上开新的一段
     if (stream) stream.getTracks().forEach((x) => x.stop());
     if (actx) actx.close().catch(() => {});
-    stream = actx = tap = rs = null;
+    stream = actx = tap = null;
     await startMic();
     lastSampleAt = performance.now();
     recBegin(stream);
@@ -1155,7 +1151,9 @@ $("#uiLang").onchange = () => {
 $("#editCurTpl").onclick = () => { $("#settings").hidden = true; openCreator(sessTemplate(state.curSess) || cfg.tpl); };
 ["#showSrc", "#tgtSize"].forEach((s) => $(s).addEventListener("input", applySettings));
 ["#maxGain", "#agcTarget", "#vad", "#silence", "#prefix", "#maxTurn", "#gain"].forEach((s) => $(s).addEventListener("input", applySettings));
-$("#resetAudio").onclick = () => { for (const [id, d] of Object.entries(AUDIO_DEFAULTS)) { const e = $("#" + id); if (e.type === "checkbox") e.checked = d; else e.value = d; } applySettings(); };
+// 不放进 applySettings:启动时它比 tap 的声明先跑
+["#maxGain", "#agcTarget", "#gain"].forEach((s) => $(s).addEventListener("input", sendGain));
+$("#resetAudio").onclick = () => { for (const [id, d] of Object.entries(AUDIO_DEFAULTS)) { const e = $("#" + id); if (e.type === "checkbox") e.checked = d; else e.value = d; } applySettings(); sendGain(); };
 
 function transcriptText() {
   return lines.filter((l) => l.src || l.tgt).map((l) => `[${l.ms != null ? fmtClock(l.ms) : l.t.toTimeString().slice(0, 8)}] ${l.ms != null ? "" : liveSpkPrefix(l)}${l.tgt}\n           ${l.src}`).join("\n");

@@ -9,6 +9,9 @@ export function toBase64(int16: Int16Array): string {
   return btoa(s);
 }
 
+/** float → PCM16(截断取整,Int16Array 赋值自动截断) */
+export function toPcm16(x: number): number { const v = Math.max(-1, Math.min(1, x)); return v < 0 ? v * 0x8000 : v * 0x7fff; }
+
 /** 每次开麦克风建一个:线性重采样到 24 kHz,再切成 100 ms 的 PCM16 块,不满一块的留到下次 */
 export class Resampler {
   carry = new Float32Array(0); resamplePos = 0; prevSample = 0;
@@ -38,7 +41,7 @@ export class Resampler {
     let off = 0;
     while (merged.length - off >= CHUNK) {
       const pcm = new Int16Array(CHUNK);
-      for (let i = 0; i < CHUNK; i++) { const v = Math.max(-1, Math.min(1, merged[off + i])); pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff; }
+      for (let i = 0; i < CHUNK; i++) pcm[i] = toPcm16(merged[off + i]);
       off += CHUNK;
       chunks.push(pcm);
     }
@@ -66,6 +69,34 @@ export class Agc {
     const y = new Float32Array(x.length);
     for (let i = 0; i < x.length; i++) y[i] = Math.max(-1, Math.min(1, x[i] * this.agcGain));
     return y;
+  }
+}
+
+/** 增益设置:运行中可能从设置面板改,主线程经 port 发给 worklet */
+export interface GainCfg { gain: string | number; maxGain: number; agcTarget: number }
+/** 一块 100 ms 音频:rms 是上一块之后放大过的样本的均方根(信号格用),gain/level 是 AGC 当前状态(信息栏显示、重开麦克风时接着用) */
+export interface Block { pcm: Int16Array; rms: number; gain: number; level: number }
+/**
+ * AudioWorklet 里的处理核心(纯计算,可在 Node 里测):每个渲染量子(128 帧)重采样到 24 kHz、AGC,直接写进 100 ms 的 PCM16 块,
+ * 写满一块交出去(主线程每秒只收 10 条消息,不用每 128 帧收一次)。AGC 仍按量子调,平滑系数和原来主线程的一样
+ */
+export class CaptureCore {
+  rs: Resampler; agc = new Agc(); pcm = new Int16Array(CHUNK); fill = 0; sq = 0; n = 0;
+  constructor(inRate: number, public cfg: GainCfg, agcState?: { gain: number; level: number }) {
+    this.rs = new Resampler(inRate);
+    if (agcState) { this.agc.agcGain = agcState.gain; this.agc.agcLevel = agcState.level; }
+  }
+  push(input: Float32Array): Block[] {
+    const x = this.agc.apply(this.rs.resample(input), this.cfg.gain, this.cfg.maxGain, this.cfg.agcTarget), out: Block[] = [];
+    for (let i = 0; i < x.length; i++) {
+      this.sq += x[i] * x[i]; this.n++;
+      this.pcm[this.fill++] = toPcm16(x[i]);
+      if (this.fill === CHUNK) {
+        out.push({ pcm: this.pcm, rms: Math.sqrt(this.sq / this.n), gain: this.agc.agcGain, level: this.agc.agcLevel });
+        this.pcm = new Int16Array(CHUNK); this.fill = 0; this.sq = 0; this.n = 0; // 旧块的 buffer 转给主线程了,换新的
+      }
+    }
+    return out;
   }
 }
 

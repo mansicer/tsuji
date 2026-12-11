@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Agc, CHUNK, Resampler, SIG_STEPS, sigStep, toBase64 } from "../src/audio";
+import { Agc, CaptureCore, CHUNK, Resampler, SIG_STEPS, sigStep, toBase64 } from "../src/audio";
 
 function fromBase64(s: string): Int16Array {
   const b = atob(s), bytes = new Uint8Array(b.length);
@@ -157,5 +157,47 @@ describe("sigStep", () => {
     expect(sigStep(0.7)).toBe(5);
     expect(sigStep(4)).toBe(5);
     expect(sigStep(NaN)).toBe(0);
+  });
+});
+
+describe("CaptureCore (AudioWorklet 处理核心)", () => {
+  // 一段带起伏的「语音」:正弦 + 包络,128 帧一个量子
+  const signal = (rate: number, secs: number) => Float32Array.from({ length: Math.round(rate * secs) }, (_, i) => 0.05 * Math.sin(i * 0.07) * (1 + Math.sin(i / rate * 3)));
+  const quanta = (x: Float32Array) => Array.from({ length: Math.floor(x.length / 128) }, (_, k) => x.subarray(k * 128, k * 128 + 128));
+  const cfg = { gain: "auto" as string | number, maxGain: 40, agcTarget: 0.14 };
+  /** 原来主线程的做法:每个量子 resample → AGC → chunk */
+  function oldPath(rate: number, qs: Float32Array[]) {
+    const rs = new Resampler(rate), agc = new Agc(), out: Int16Array[] = [];
+    for (const q of qs) out.push(...rs.chunk(agc.apply(rs.resample(q), cfg.gain, cfg.maxGain, cfg.agcTarget)));
+    return out;
+  }
+
+  for (const rate of [48000, 44100]) it(`emits exact 2400-sample blocks at ${rate} Hz, same samples as the old main-thread path`, () => {
+    const qs = quanta(signal(rate, 2.05)), core = new CaptureCore(rate, { ...cfg }), got: Int16Array[] = [];
+    for (const q of qs) for (const b of core.push(q)) { expect(b.pcm.length).toBe(CHUNK); got.push(b.pcm); }
+    const want = oldPath(rate, qs);
+    expect(got.length).toBe(20);
+    expect(got.length).toBe(want.length);
+    for (let k = 0; k < got.length; k++) expect(Array.from(got[k])).toEqual(Array.from(want[k])); // 同样的运算顺序,逐样本相同
+    expect(new Set(got.map((p) => p.buffer)).size).toBe(got.length); // 每块独立的 buffer(转移后不会被后面的写坏)
+  });
+
+  it("reports block RMS and the current AGC gain/level", () => {
+    const core = new CaptureCore(48000, { gain: 4, maxGain: 40, agcTarget: 0.14 });
+    const blocks = quanta(new Float32Array(48000).fill(0.1)).flatMap((q) => core.push(q));
+    const last = blocks[blocks.length - 1];
+    expect(last.gain).toBeGreaterThan(3.9); // 固定 4 倍,平滑到接近 4
+    expect(last.rms).toBeCloseTo(0.1 * last.gain, 2);
+    expect(last.level).toBe(core.agc.agcLevel);
+  });
+
+  it("applies runtime gain settings and resumes AGC state", () => {
+    const core = new CaptureCore(48000, { gain: 1, maxGain: 40, agcTarget: 0.14 });
+    const run = (s: number) => quanta(new Float32Array(48000 * s).fill(0.05)).flatMap((q) => core.push(q));
+    expect(run(1).pop()!.gain).toBeCloseTo(1, 5);
+    core.cfg = { gain: 8, maxGain: 40, agcTarget: 0.14 }; // 主线程经 port 发来的新设置
+    expect(run(1).pop()!.gain).toBeGreaterThan(7.5); // 每个量子平滑 1%,1 秒(375 个量子)走完约 98%
+    const resumed = new CaptureCore(48000, cfg, { gain: 5, level: 0.02 });
+    expect(resumed.agc.agcGain).toBe(5); expect(resumed.agc.agcLevel).toBe(0.02);
   });
 });
