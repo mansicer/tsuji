@@ -121,7 +121,7 @@ function fillLangSelects() {
 
 // ---------- 模板 ----------
 // 模板 = { id, name, source, target, description, style, asrPrompt, glossary(文本) }
-// 没有内置模板,列表里全是普通模板。空模板(id general)不在列表里:模板页「空白开始」用它,会话的模板被删掉时也退回它;
+// 没有内置模板,列表里全是普通模板。空模板(id general)不在列表里:模板页「不使用模板开始」用它,会话的模板被删掉时也退回它;
 // 给它存声纹库时才存成一个普通模板(名字「通用模板」),以前改过通用模板的设备也一样,之后能删、能存服务器。
 // 示例模板(shared/examples.ts)首次使用时加进用户的模板,之后就是普通模板:有服务器模板的部署由服务器加,没有的加在本机
 const BLANK_ID = "general";
@@ -1094,12 +1094,28 @@ function exportTemplate(tp: Template): void {
     JSON.stringify({ format: "tsuji-template", version: 1, template: { id, name, source, target, description, style, asrPrompt, spkNotes, glossary, ...(voices ? { voices } : {}) } }, null, 2), "application/json");
 }
 $("#importTpl").onclick = () => $("#importFile").click();
-$("#restoreEx").onclick = async () => {
-  try {
-    if (api.caps.serverTemplates) { srvGen++; setSrvTemplates((await api.restoreExamples()).map((x) => ({ ...x, scope: "server" }))); }
-    else addLocalExamples(true);
-    renderHome(); flashBtn($("#restoreEx"), t("home.exRestored"));
-  } catch (e) { console.error(e); flash(t("flash.tplSave") + (e as Error).message); }
+/** 补回删掉的示例模板(改过的不动) */
+async function restoreExamples(): Promise<void> {
+  if (api.caps.serverTemplates) { srvGen++; setSrvTemplates((await api.restoreExamples()).map((x) => ({ ...x, scope: "server" }))); }
+  else addLocalExamples(true);
+  if (state.view === "tpl") renderHome();
+}
+/** 设置里的「重置到初始设置」:设置项回到默认(界面语言、麦克风、创建模板的模型、新会话的默认设置和当前会话的设置),补回示例模板。
+ *  自己的模板、会话、字幕、其他会话的设置和费用记录都不动。点两次才执行 */
+$("#resetAll").onclick = async () => {
+  const b = $("#resetAll");
+  if (!b.dataset.armed) { b.dataset.armed = "1"; b.textContent = t("set.resetAllSure"); setTimeout(() => { delete b.dataset.armed; b.textContent = t("set.resetAll"); }, 3000); return; }
+  delete b.dataset.armed;
+  for (const k of ["uiLang", "micId", "ctModel"]) store.set(k, null);
+  cfg.micId = "";
+  state.sessDefaults = {}; store.set("sessDefaults", JSON.stringify({}));
+  if (state.curSess) { state.curSess.settings = {}; saveSessions(); }
+  loadSettings();
+  $("#uiLang").value = /^zh/i.test(navigator.language || "") ? "zh" : "en";
+  $("#uiLang").onchange!(new Event("change")); // 换界面语言并刷新所有文字
+  if (state.running) restartMic(); // 换回系统默认麦克风
+  try { await restoreExamples(); } catch (e) { console.error(e); flash(t("flash.tplSave") + (e as Error).message); return; }
+  flashBtn(b, t("set.resetDone"));
 };
 $("#importFile").onchange = async (e: Event) => {
   const input = e.target as HTMLInputElement, f = input.files![0]; input.value = "";

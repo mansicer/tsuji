@@ -172,12 +172,50 @@ test("没有内置模板:示例模板能删,删了不自动加回,可以恢复;�
   await del2.click(); await del2.click();
   await expect(cards).toHaveCount(0);
   await expect(page.locator("#tplList .hint")).toBeVisible();
-  await page.click("#restoreEx");
+  await resetAll(page);
   await expect(cards).toHaveCount(2);
   await expect(page.locator("#tplList .hint")).toHaveCount(0);
 });
 
-test("空白开始:不用模板直接开一个会话;会话的模板被删掉后退回空模板", async ({ page }) => {
+/** 设置里的「重置到初始设置」:点两次才执行 */
+async function resetAll(page: import("@playwright/test").Page) {
+  await page.click("#openSettings");
+  await page.click("#resetAll"); await page.click("#resetAll");
+  await expect(page.locator("#resetAll")).toHaveText(/已重置|Reset done/);
+  await page.click("#closeSettings");
+}
+
+test("重置到初始设置:设置回到默认,补回示例模板,自己的模板不动", async ({ page }) => {
+  await useConfig(page, { serverTemplates: false });
+  await openApp(page, () => { localStorage.setItem("jls.uiLang", "zh"); localStorage.setItem("jls.sessDefaults", JSON.stringify({ maxGain: "10", showSrc: "false" })); });
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await page.click("#toTpl");
+  const cards = page.locator("#tplList .card");
+  await expect(cards).toHaveCount(2);
+  const del = cards.filter({ hasText: "MyGO" }).locator(".btn.i-trash");
+  await del.click(); await del.click();
+  await page.evaluate(() => { const t = JSON.parse(localStorage.getItem("jls.templates") || "[]"); t.push({ id: "mine", name: "Mine", source: "ja", target: "zh-Hans", description: "", style: "", asrPrompt: "", glossary: "" }); localStorage.setItem("jls.templates", JSON.stringify(t)); });
+  await page.click("#openSettings");
+  // 当前会话(假数据里的 sA)改两项设置
+  await page.evaluate(() => { const g = document.querySelector<HTMLInputElement>("#maxGain")!; g.value = "10"; g.dispatchEvent(new Event("input")); const c = document.querySelector<HTMLInputElement>("#showSrc")!; c.checked = false; c.dispatchEvent(new Event("input")); });
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("jls.sessions") || "[]").find((x: any) => x.id === "sA").settings.maxGain)).toBe("10");
+  // 第一次点只是确认,什么都不变
+  await page.click("#resetAll");
+  expect(await page.evaluate(() => localStorage.getItem("jls.uiLang"))).toBe("zh");
+  await page.click("#resetAll");
+  await expect(page.locator("#maxGain")).toHaveValue("40");
+  await expect(page.locator("#showSrc")).toBeChecked();
+  // 界面语言回到浏览器语言(测试浏览器是 en-US)
+  expect(await page.evaluate(() => localStorage.getItem("jls.uiLang"))).toBe("en");
+  await expect(page.locator("#resetAll")).toHaveText("Reset done");
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("jls.sessDefaults") || "{}"))).toEqual({});
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("jls.sessions") || "[]").find((x: any) => x.id === "sA").settings)).toEqual({});
+  await page.click("#closeSettings"); // 设置是从模板页打开的,关掉后还在模板页
+  await expect(cards.filter({ hasText: "MyGO" })).toHaveCount(1);
+  await expect(cards.filter({ hasText: "Mine" })).toHaveCount(1);
+});
+
+test("不使用模板开始:不用模板直接开一个会话;会话的模板被删掉后退回空模板", async ({ page }) => {
   await useConfig(page, { serverTemplates: false });
   await openApp(page);
   await page.waitForFunction(() => window.__api.includes("GET /config"));
@@ -209,11 +247,11 @@ test("以前改过通用模板的设备:改过的那份变成普通模板,能删
   await expect(card.locator(".btn.i-trash")).toHaveCount(1);
 });
 
-test("有服务器模板时,恢复示例模板走服务器", async ({ page }) => {
+test("有服务器模板时,重置时补回示例模板走服务器", async ({ page }) => {
   await openApp(page);
   await page.waitForFunction(() => window.__api.includes("GET /templates"));
   await page.click("#toTpl");
-  await page.click("#restoreEx");
+  await resetAll(page);
   await expect(page.locator("#tplList .card", { hasText: "Example" })).toHaveCount(1);
   expect(await page.evaluate(() => window.__api.includes("POST /templates/examples"))).toBe(true);
 });

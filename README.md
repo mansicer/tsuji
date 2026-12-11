@@ -43,7 +43,7 @@ At live events: keep the screen on, don't switch to another app (iOS stops the m
 
 ### Example templates
 
-Added to your templates the first time you open the app. After that they are ordinary templates: edit them, delete them, or bring them back with **Restore examples** on the Templates page.
+Added to your templates the first time you open the app. After that they are ordinary templates: edit them, delete them, or bring them back with **Reset to initial settings** in Settings (which also restores default settings and leaves your own templates and sessions alone).
 
 - **MyGO!!!!!の迷子集会**: BanG Dream! MyGO!!!!! radio show (characters, voice actors, songs, speaker cues)
 - **EXTEND STEP HOOOOPE! 番組イベント2026**: live event of a rookie voice-actor radio show by Bunka Hoso Extend

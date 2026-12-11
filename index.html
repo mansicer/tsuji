@@ -35,7 +35,6 @@
     <div class="btns">
       <button class="btn primary i-plus" id="newTpl" data-i18n="home.new"></button>
       <button class="btn i-upload" id="importTpl" data-i18n="home.import"></button>
-      <button class="btn i-restore" id="restoreEx" data-i18n="home.restoreEx"></button>
       <button class="btn i-play" id="blankStart" data-i18n="home.blank"></button>
       <input type="file" id="importFile" accept=".json,application/json" hidden>
       <input type="file" id="mediaFile" accept="audio/*,video/*,.mkv,.mov,.m4a,.flac,.ogg,.opus,.webm" hidden>
@@ -155,6 +154,8 @@
         <option value="gpt-6-luna">gpt-6-luna</option>
       </select><small id="ctModelHint"></small></label>
     <div class="btns" id="logoutBox" hidden><span class="hint" id="whoami"></span><button class="btn i-x" id="logout" data-i18n="set.logout"></button></div>
+    <div class="hint" data-i18n="set.resetAllHint"></div>
+    <div class="btns"><button class="btn i-restore" id="resetAll" data-i18n="set.resetAll"></button></div>
   </section>
 
   <section id="langSec" class="sess">

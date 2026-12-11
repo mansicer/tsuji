@@ -305,7 +305,7 @@ test.describe.serial("live speaker identification: GPT judge", () => {
       localStorage.setItem("jls.templates", JSON.stringify(tps));
     });
     await page.click("#toTpl");
-    await page.click("#blankStart"); // 这组新开的页面没有存过空模板(没有卡片),用空白开始开新会话
+    await page.click("#blankStart"); // 这组新开的页面没有存过空模板(没有卡片),用「不使用模板开始」开新会话
     // 假的 GPT 判定:按请求里每组的句子(文本 → 脚本里的声音)多数决,带「自我介绍」证据回名字;翻译请求照旧走原来的假接口
     await page.evaluate(([who, names]) => {
       const prev = window.fetch; (window as any).__judge = [];
