@@ -278,7 +278,7 @@ function saveLines() {
   const ss = state.curSess, key = sessKey(ss), gen = curGen(key);
   pendingSave = () => {
     pendingSave = null;
-    if (curGen(key) !== gen) return;
+    if (curGen(key) !== gen || (ss && !state.sessions.includes(ss))) return; // 会话已删除(删当前会话时切换要先读下一个会话,中间可能还有保存)
     lastWrite = state.lineStore.set(key, lines.map((l) => ({ id: l.id, raw: l.raw, src: l.src, tgt: l.tgt, t: l.t.getTime(), done: l.done, ...(l.ms != null ? { s: l.ms, e: l.endMs } : {}), ...(l.aStart != null ? { as: l.aStart, ae: l.aEnd } : {}), ...(l.spk != null ? { k: l.spk, kc: l.spc, ...(l.spkBy ? { kb: l.spkBy } : {}) } : {}), ...(l.lspk ? { lg: l.lspk.g, ln: l.lspk.name, ls: l.lspk.src, lc: l.lspk.conf } : {}) })));
     if (ss) { ss.count = lines.length; ss.updatedAt = Date.now(); saveSessionsSoon(); }
   };
