@@ -121,10 +121,11 @@ function fillLangSelects() {
 
 // ---------- 模板 ----------
 // 模板 = { id, name, source, target, description, style, asrPrompt, glossary(文本) }
-// 内置的只有通用(空白)模板:它是「不用模板直接开始」的入口,也是会话找不到模板时的兜底;改过的以同 id 存在本机,可恢复。
+// 没有内置模板,列表里全是普通模板。空模板(id general)不在列表里:模板页「空白开始」用它,会话的模板被删掉时也退回它;
+// 给它存声纹库时才存成一个普通模板(名字「通用模板」),以前改过通用模板的设备也一样,之后能删、能存服务器。
 // 示例模板(shared/examples.ts)首次使用时加进用户的模板,之后就是普通模板:有服务器模板的部署由服务器加,没有的加在本机
-const GENERAL: Omit<Template, "name"> = { id: "general", source: "ja", target: "zh-Hans", description: "", style: "", asrPrompt: "", glossary: "" };
-function builtins(): Template[] { return [{ ...GENERAL, name: t("tpl.blank") }]; }
+const BLANK_ID = "general";
+function blankTemplate(): Template { return { id: BLANK_ID, name: t("tpl.blank"), source: "ja", target: "zh-Hans", description: "", style: "", asrPrompt: "", glossary: "" }; }
 /** 把本机还没有的示例模板加进本机模板。force = 用户点了「恢复示例模板」;否则只在第一次加(删掉的不再自动加回) */
 function addLocalExamples(force = false): void {
   if (!force && store.get("examplesSeeded", null)) return;
@@ -133,23 +134,21 @@ function addLocalExamples(force = false): void {
   if (add.length) store.set("templates", JSON.stringify(userTemplates().concat(add)));
   store.set("examplesSeeded", "1");
 }
-// 用户模板分两处:本机(localStorage templates,含改过的内置模板)和服务器(本机缓存在 srvTemplates,启动时刷新)
+// 用户模板分两处:本机(localStorage templates)和服务器(本机缓存在 srvTemplates,启动时刷新)
 function userTemplates(): Template[] { return store.json("templates", []); }
 function srvTemplates(): Template[] { return api.caps.serverTemplates ? store.json("srvTemplates", []) : []; } // 部署没有服务器模板时全按本机处理
 function setSrvTemplates(list: Template[]): void { store.set("srvTemplates", JSON.stringify(list)); }
 let srvGen = 0; // 本机改过服务器模板就加一:之前发出的列表请求结果作废,免得旧列表盖掉刚改的
 function allTemplates(): Template[] {
-  const user = userTemplates(), byId = new Map(user.map((x) => [x.id, x] as const)), bs = builtins(), isB = (x: Template) => bs.some((b) => b.id === x.id);
-  const out: Template[] = bs.map((b) => (byId.has(b.id) ? { ...b, ...byId.get(b.id), builtin: true, modified: true, scope: "local" } : { ...b, builtin: true }));
-  const local = user.filter((x) => !isB(x)).map((x) => ({ ...x, scope: "local" as const }));
-  return out.concat(local, srvTemplates().filter((x) => !isB(x) && !local.some((l) => l.id === x.id)).map((x) => ({ ...x, scope: "server" as const })));
+  const local: Template[] = userTemplates().map((x) => ({ ...x, scope: "local" as const }));
+  return local.concat(srvTemplates().filter((x) => !local.some((l) => l.id === x.id)).map((x) => ({ ...x, scope: "server" as const })));
 }
-function getTemplate(id: string): Template | undefined { return allTemplates().find((x) => x.id === id); }
-/** 存模板:scope 没给就沿用原来的,新模板默认存本机;内置模板的修改只存本机。换了地方就从原处删掉 */
+/** 按 id 找模板;空模板没存过时也返回它(会话、声纹库都按 id 找) */
+function getTemplate(id: string): Template | undefined { return allTemplates().find((x) => x.id === id) || (id === BLANK_ID ? blankTemplate() : undefined); }
+/** 存模板:scope 没给就沿用原来的,新模板默认存本机。换了地方就从原处删掉 */
 function putTemplate(tp: Template): void {
   const prev = getTemplate(tp.id), voices = tp.voices !== undefined ? tp.voices : prev && prev.voices; // 编辑模板时草稿里没有声纹库,沿用原来的
-  const isB = builtins().some((b) => b.id === tp.id);
-  const scope = isB || !api.caps.serverTemplates ? "local" : tp.scope || (prev && prev.scope) || "local";
+  const scope = !api.caps.serverTemplates ? "local" : tp.scope || (prev && prev.scope) || "local";
   const clean: Template = { ...(voices && Object.keys(voices).length ? { voices } : {}), id: tp.id, name: tp.name, source: tp.source, target: tp.target, description: tp.description || "", style: tp.style || "", asrPrompt: tp.asrPrompt || "", spkNotes: tp.spkNotes || "", glossary: tp.glossary || "", updatedAt: Date.now() };
   if (scope === "server") {
     srvGen++; setSrvTemplates(srvTemplates().filter((x) => x.id !== tp.id).concat({ ...clean, scope: "server" }));
@@ -1065,12 +1064,12 @@ initLiveSpk({ saveLines, getTemplate, putTemplate, isFileSess, onStats: showLat 
 // ---------- 模板列表 ----------
 function renderHome() {
   const list = $("#tplList");
-  list.replaceChildren();
-  for (const tp of allTemplates()) {
+  const all = allTemplates();
+  list.replaceChildren(...(all.length ? [] : [el("div", { className: "hint i-info", textContent: t("home.empty") })]));
+  for (const tp of all) {
     const g = parseGlossary(tp.glossary);
     const h = el("h3", { textContent: tp.name });
-    if (tp.builtin) h.append(el("span", { className: "tag", textContent: t(tp.modified ? "card.modified" : "card.builtin") }));
-    else if (api.caps.serverTemplates) h.append(el("span", { className: "tag scope", textContent: t(tp.scope === "server" ? "card.server" : "card.local") }));
+    if (api.caps.serverTemplates) h.append(el("span", { className: "tag scope", textContent: t(tp.scope === "server" ? "card.server" : "card.local") }));
     if (state.curSess && state.curSess.tplId === tp.id) h.append(el("span", { className: "tag", textContent: t("card.current") }));
     const btn = (key: string, fn: () => void, primary: boolean, icon: string) => el("button", { className: "btn" + (primary ? " primary" : "") + " i-" + icon, textContent: t(key), onclick: fn });
     const btns = el("div", { className: "btns" },
@@ -1079,13 +1078,11 @@ function renderHome() {
       btn("card.edit", () => openCreator(tp), false, "edit"),
       btn("card.dup", () => { putTemplate({ ...tp, id: newId(), name: tp.name + t("card.copy") }); renderHome(); }, false, "copy"),
       btn("card.export", () => exportTemplate(tp), false, "download"));
-    if (!tp.builtin || tp.modified) {
-      const del: HTMLButtonElement = btn(tp.builtin ? "card.reset" : "card.del", () => {
-        if (!del.dataset.armed) { del.dataset.armed = "1"; del.textContent = t("card.delSure"); setTimeout(() => { delete del.dataset.armed; del.textContent = t(tp.builtin ? "card.reset" : "card.del"); }, 3000); return; }
-        removeTemplate(tp.id); renderHome();
-      }, false, tp.builtin ? "restore" : "trash");
-      btns.append(del);
-    }
+    const del: HTMLButtonElement = btn("card.del", () => {
+      if (!del.dataset.armed) { del.dataset.armed = "1"; del.textContent = t("card.delSure"); setTimeout(() => { delete del.dataset.armed; del.textContent = t("card.del"); }, 3000); return; }
+      removeTemplate(tp.id); renderHome();
+    }, false, "trash");
+    btns.append(del);
     list.append(el("div", { className: "card" + (state.curSess && state.curSess.tplId === tp.id ? " current" : "") },
       h, el("div", { className: "meta", textContent: t("card.meta", { src: srcName(tp.source), tgt: tgtName(tp.target), p: g.people.length, n: g.terms.length }) }),
       tp.description ? el("div", { className: "meta desc", textContent: tp.description.slice(0, 120) + (tp.description.length > 120 ? "…" : "") }) : null, btns));
@@ -1115,6 +1112,7 @@ $("#importFile").onchange = async (e: Event) => {
   } catch { alert(t("home.importFail")); }
 };
 $("#newTpl").onclick = () => openCreator(null);
+$("#blankStart").onclick = () => { newSession(BLANK_ID); show("live"); };
 
 // ---------- 创建 / 编辑模板(和 GPT 对话) ----------
 initCreator({ show, newSession, putTemplate, newId, applySettings, addMtCost });
@@ -1200,7 +1198,7 @@ $("#recap").onclick = async (e: MouseEvent) => {
 
 // ---------- 启动 ----------
 // init* 必须在下面第一个 await 之前调用:在那之前模块代码同步执行,点击等事件回调插不进来,不会用到还没注入依赖的模块
-initSessions({ AUDIO_DEFAULTS, builtins, allTemplates, getTemplate, loadSettings, stop, fileJob, filePause, flushLines, restoreLines, liveSpkSession, loadMemo, spkPanel, history, queue, sessionConfig, bumpGen, show });
+initSessions({ AUDIO_DEFAULTS, blankTemplate, allTemplates, getTemplate, loadSettings, stop, fileJob, filePause, flushLines, restoreLines, liveSpkSession, loadMemo, spkPanel, history, queue, sessionConfig, bumpGen, show });
 // 录音转文件会话:同一模板、同样的语言
 initRecord({ saveSessions, getStream: () => stream, audioNow: () => liveAudio.now(), openSession: (id) => void switchSession(id).then((ok) => ok && show("live")), toFileSession: async (live, f) => { const ss = newFileSession(live.tplId, f, { source: live.source, target: live.target, fromLive: live.id }); await attachMedia(ss, f); return ss; } });
 initTranslate({ queue, history, sessKey, curGen, renderLine, addMtCost, lat, mtHist, diag, showLat });

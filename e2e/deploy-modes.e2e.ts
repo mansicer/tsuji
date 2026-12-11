@@ -154,25 +154,59 @@ test("服务器没配置登录方式:页面上一直留着说明,不弹登录框
   await expect(page.locator("#login")).toBeHidden();
 });
 
-test("示例模板是普通模板:没有服务器模板时加在本机,能删,删了不自动加回,可以恢复", async ({ page }) => {
+test("没有内置模板:示例模板能删,删了不自动加回,可以恢复;删光后有提示", async ({ page }) => {
   await useConfig(page, { serverTemplates: false });
   await openApp(page);
   await page.waitForFunction(() => window.__api.includes("GET /config"));
   await page.click("#toTpl");
   const cards = page.locator("#tplList .card");
-  await expect(cards).toHaveCount(3); // 通用 + 两个示例
-  const ex = cards.filter({ hasText: "MyGO" });
-  await expect(ex.locator(".tag", { hasText: /Built-in|内置/ })).toHaveCount(0);
-  const del = ex.locator(".btn.i-trash");
+  await expect(cards).toHaveCount(2); // 只有两个示例,没有内置的通用模板
+  await expect(page.locator("#tplList .tag", { hasText: /Built-in|内置/ })).toHaveCount(0);
+  const del = cards.filter({ hasText: "MyGO" }).locator(".btn.i-trash");
   await del.click(); await del.click();
-  await expect(cards).toHaveCount(2);
+  await expect(cards).toHaveCount(1);
   await reload(page); // 刷新后还停在模板页
   await page.waitForFunction(() => window.__api.includes("GET /config"));
-  await expect(cards).toHaveCount(2);
+  await expect(cards).toHaveCount(1);
+  const del2 = cards.locator(".btn.i-trash");
+  await del2.click(); await del2.click();
+  await expect(cards).toHaveCount(0);
+  await expect(page.locator("#tplList .hint")).toBeVisible();
   await page.click("#restoreEx");
-  await expect(cards).toHaveCount(3);
-  // 通用模板仍是内置的,不能删
-  await expect(cards.filter({ has: page.locator(".tag", { hasText: /Built-in|内置/ }) }).locator(".btn.i-trash")).toHaveCount(0);
+  await expect(cards).toHaveCount(2);
+  await expect(page.locator("#tplList .hint")).toHaveCount(0);
+});
+
+test("空白开始:不用模板直接开一个会话;会话的模板被删掉后退回空模板", async ({ page }) => {
+  await useConfig(page, { serverTemplates: false });
+  await openApp(page);
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await page.click("#toTpl");
+  await page.click("#blankStart");
+  await expect(page.locator("#title")).toContainText(/通用模板|General/);
+  const s = await page.evaluate(() => JSON.parse(localStorage.getItem("jls.sessions") || "[]"));
+  expect(s[0].tplId).toBe("general");
+  // 空模板不会因为开了会话就出现在模板列表里
+  await page.click("#toTpl");
+  await expect(page.locator("#tplList .card")).toHaveCount(2);
+  // 用示例模板开会话,再把模板删掉:会话还能打开,模板退回空模板
+  await page.locator("#tplList .card", { hasText: "MyGO" }).locator(".btn.primary").click();
+  await page.click("#toTpl");
+  const del = page.locator("#tplList .card", { hasText: "MyGO" }).locator(".btn.i-trash");
+  await del.click(); await del.click();
+  await expect(page.locator("#curTplName")).toContainText(/通用模板|General/);
+  await reload(page);
+  await expect(page.locator("#curTplName")).toContainText(/通用模板|General/);
+});
+
+test("以前改过通用模板的设备:改过的那份变成普通模板,能删", async ({ page }) => {
+  await useConfig(page, { serverTemplates: false });
+  await openApp(page, () => localStorage.setItem("jls.templates", JSON.stringify([{ id: "general", name: "我的通用", source: "en", target: "zh-Hans", description: "", style: "", asrPrompt: "", glossary: "" }])));
+  await page.waitForFunction(() => window.__api.includes("GET /config"));
+  await page.click("#toTpl");
+  const card = page.locator("#tplList .card", { hasText: "我的通用" });
+  await expect(card).toHaveCount(1);
+  await expect(card.locator(".btn.i-trash")).toHaveCount(1);
 });
 
 test("有服务器模板时,恢复示例模板走服务器", async ({ page }) => {
