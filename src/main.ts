@@ -74,11 +74,14 @@ async function loadConfig(): Promise<void> {
 }
 
 // 滑动条刻度:每项列出带数字的主刻度,默认值高亮;点刻度直接跳到该值
+// 同源嵌入页可提供默认字幕大小。保留会话里手动设置的字号和独立页面的默认值。
+const embeddedSize = Number(window.frameElement?.getAttribute("data-subtitle-size"));
+const defaultSubtitleSize = Number.isInteger(embeddedSize) && embeddedSize >= 16 && embeddedSize <= 40 ? embeddedSize : 24;
 const TICKS: Record<string, number[]> = {
   maxGain: [1, 10, 20, 30, 40, 50], agcTarget: [2, 8, 14, 20, 25], vad: [0.05, 0.2, 0.4, 0.6, 0.9],
-  silence: [200, 600, 1000, 1500, 2000], maxTurn: [3, 8, 15, 20, 25, 30], prefix: [0, 300, 500, 750, 1000], tgtSize: [16, 24, 32, 40],
+  silence: [200, 600, 1000, 1500, 2000], maxTurn: [3, 8, 15, 20, 25, 30], prefix: [0, 300, 500, 750, 1000], tgtSize: [...new Set([16, defaultSubtitleSize, 32, 40])].sort((a, b) => a - b),
 };
-const TICK_DEF: Record<string, number> = { tgtSize: 24 }; // 不在收音设置里的滑动条的默认值
+const TICK_DEF: Record<string, number> = { tgtSize: defaultSubtitleSize }; // 不在收音设置里的滑动条的默认值
 function buildTicks() {
   for (const [id, marks] of Object.entries(TICKS)) {
     const r = $("#" + id), min = Number(r.min), max = Number(r.max), def = TICK_DEF[id] ?? AUDIO_DEFAULTS[id];
@@ -203,7 +206,7 @@ function loadSettings() {
   $("#mtEffort").value = sget("mtEffort", DEF.mtEffort);
   for (const [id, d] of Object.entries(AUDIO_DEFAULTS)) { const e = $("#" + id), v = sget(id, String(d)); if (e.type === "checkbox") e.checked = v === "true"; else e.value = v; }
   $("#showSrc").checked = sget("showSrc", "1") === "1";
-  $("#tgtSize").value = sget("tgtSize", "24");
+  $("#tgtSize").value = sget("tgtSize", String(defaultSubtitleSize));
   $("#showDiag").checked = store.get("showDiag", "") === "1";
   applySettings();
 }
@@ -233,7 +236,7 @@ function applySettings() {
   updateRangeFill();
   // 和默认值相同就不落盘,之后更新页面默认值时会跟着换;会话级的项存进当前会话
   store.set("ctModel", $("#ctModel").value === DEF.ct ? null : $("#ctModel").value);
-  for (const [id, d] of [["asrModel", DEF.asr], ["mtModel", DEF.mt], ["mtEffort", DEF.mtEffort], ["tgtSize", "24"]]) sset(id, $("#" + id).value === d ? null : $("#" + id).value);
+  for (const [id, d] of [["asrModel", DEF.asr], ["mtModel", DEF.mt], ["mtEffort", DEF.mtEffort], ["tgtSize", String(defaultSubtitleSize)]]) sset(id, $("#" + id).value === d ? null : $("#" + id).value);
   saveAudioSettings();
   sset("showSrc", $("#showSrc").checked ? null : "0");
   store.set("showDiag", $("#showDiag").checked ? "1" : null);
