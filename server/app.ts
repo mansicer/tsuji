@@ -135,8 +135,14 @@ function core(o: ServerOpts) {
     let pre: unknown;
     try { pre = (req as IncomingMessage & { body?: unknown }).body; } catch { throw new HttpError(400, "invalid JSON"); }
     if (pre !== undefined && pre !== null) {
-      if (typeof pre !== "string" && !Buffer.isBuffer(pre)) return pre;
-      if (pre.length > limit) throw new HttpError(413, "body too large");
+      if (typeof pre !== "string" && !Buffer.isBuffer(pre)) {
+        let json: string;
+        try { json = JSON.stringify(pre); } catch { throw new HttpError(400, "invalid JSON"); }
+        if (typeof json !== "string") throw new HttpError(400, "invalid JSON");
+        if (Buffer.byteLength(json) > limit) throw new HttpError(413, "body too large");
+        return pre;
+      }
+      if ((typeof pre === "string" ? Buffer.byteLength(pre) : pre.length) > limit) throw new HttpError(413, "body too large");
       try { return pre.length ? JSON.parse(pre.toString("utf8")) : {}; } catch { throw new HttpError(400, "invalid JSON"); }
     }
     if (req.readableEnded) return {};
