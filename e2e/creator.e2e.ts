@@ -121,3 +121,30 @@ test("a new template is saved on the server or only on this device, and can be m
   expect(await local()).toEqual(["本机", "云端"]);
   expect(errors).toEqual([]);
 });
+
+test("discarding a draft aborts its active creator request", async ({ page }) => {
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    (window as any).__creatorAborted = false;
+    (window as any).__creatorStarted = false;
+    window.fetch = async (url, opt) => {
+      if (!String(url).includes("/api/creator")) return real(url, opt);
+      (window as any).__creatorStarted = true;
+      return new Promise<Response>((_resolve, reject) => {
+        opt?.signal?.addEventListener("abort", () => {
+          (window as any).__creatorAborted = true;
+          reject(new DOMException("aborted", "AbortError"));
+        }, { once: true });
+      });
+    };
+  });
+  await openApp(page);
+  await page.click("#toTpl"); await page.click("#newTpl");
+  await page.fill("#chatInput", "old draft"); await page.click("#chatSend");
+  await page.waitForFunction(() => (window as any).__creatorStarted);
+  await page.click("#tabDraft"); await page.click("#dDiscard"); await page.click("#dDiscard");
+  await page.waitForFunction(() => (window as any).__creatorAborted);
+  await page.click("#newTpl");
+  await expect(page.locator("#chatLog .msg.note")).toHaveCount(1);
+  await expect(page.locator("#chatSend")).toBeEnabled();
+});
