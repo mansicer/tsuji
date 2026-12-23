@@ -94,3 +94,32 @@ test("a send backlog of more than ~3 s of audio for ~3 s closes the connection a
   await page.waitForFunction(() => window.__wss.length === 2 && window.__ws.readyState === 1, null, { timeout: 8000 });
   expect(await page.evaluate(() => window.__wss[0].readyState)).toBe(3);
 });
+
+test("stopping during microphone permission closes the late stream", async ({ page }) => {
+  await openApp(page, () => {
+    const w = window as any, media = navigator.mediaDevices, real = media.getUserMedia.bind(media);
+    media.getUserMedia = async (cfg) => {
+      await new Promise<void>((resolve) => { w.__allowMic = resolve; });
+      const ms = await real(cfg); w.__lateStream = ms; return ms;
+    };
+  });
+  await page.click("#go");
+  await page.waitForFunction(() => !!(window as any).__allowMic);
+  await page.click("#go");
+  await page.evaluate(() => (window as any).__allowMic());
+  await page.waitForFunction(() => (window as any).__lateStream?.getTracks().every((t: MediaStreamTrack) => t.readyState === "ended"));
+  await expect(page.locator("#go.stop")).toHaveCount(0);
+  expect(await page.evaluate(() => window.__wss.length)).toBe(0);
+});
+
+test("failed worklet setup releases the acquired microphone", async ({ page }) => {
+  await openApp(page, () => {
+    const w = window as any, media = navigator.mediaDevices, real = media.getUserMedia.bind(media);
+    media.getUserMedia = async (cfg) => { const ms = await real(cfg); w.__failedStream = ms; return ms; };
+    AudioWorklet.prototype.addModule = async () => { throw new Error("test worklet failure"); };
+  });
+  await page.click("#go");
+  await page.waitForFunction(() => (window as any).__failedStream?.getTracks().every((t: MediaStreamTrack) => t.readyState === "ended"));
+  await expect(page.locator("#go.stop")).toHaveCount(0);
+  expect(await page.evaluate(() => window.__wss.length)).toBe(0);
+});

@@ -608,6 +608,18 @@ function setStatus(key: string, kind?: string, extra = ""): void { statusKey = k
 
 // ---------- 麦克风 → 24 kHz PCM16 ----------
 let stream: MediaStream | null = null, actx: AudioContext | null = null, tap: AudioWorkletNode | null = null, wakeLock: WakeLockSentinel | null = null;
+let micGen = 0, micStarting = false;
+let pendingMic: { ctx: AudioContext; stream: MediaStream | null } | null = null;
+function closeCapture(ctx: AudioContext | null, ms: MediaStream | null): void {
+  ms?.getTracks().forEach((x) => x.stop());
+  if (ctx && ctx.state !== "closed") ctx.close().catch(() => {});
+}
+function cancelCapture(): void {
+  if (pendingMic) closeCapture(pendingMic.ctx, pendingMic.stream);
+  pendingMic = null;
+  closeCapture(actx, stream);
+  stream = actx = tap = null;
+}
 // agc 只是 worklet 里 AGC 状态的镜像:信息栏显示倍数,重开麦克风时传回去接着用;停止时清零
 let agc = new Agc();
 const gainCfg = (): GainCfg => ({ gain: cfg.gain, maxGain: cfg.maxGain, agcTarget: cfg.agcTarget });
@@ -630,30 +642,44 @@ function onBlock(b: Block): void {
   liveAudio.push(pcm); // 不管连没连上都进缓冲,时钟不断
   if (open) { const ws = state.ws!; checkBacklog(ws, api.sendAudio(ws, pcm)); addAsrCost(CHUNK / 24000); }
 }
-async function startMic() {
+async function startMic(gen: number): Promise<boolean> {
   // iOS Safari:AudioContext 要在点击的同步阶段建好并 resume(await 之后就不算用户手势了);
   // 也不能指定 24 kHz(和硬件采样率不一致时麦克风只出静音),统一用默认采样率再在 JS 里重采样
-  const Ctx: typeof AudioContext = window.AudioContext || (window as any).webkitAudioContext; // 旧版 Safari 只有带前缀的
-  actx = new Ctx();
-  const resumed = actx.resume().catch(() => {});
-  const want = { channelCount: 1, ...cfg.mic };
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: cfg.micId ? { ...want, deviceId: { exact: cfg.micId } } : want }); }
-  catch (e) {
-    // 选定的麦克风拔掉了:退回系统默认,不让整个收音失败
-    if (!cfg.micId || !["OverconstrainedError", "NotFoundError", "NotReadableError"].includes((e as Error).name)) throw e;
-    stream = await navigator.mediaDevices.getUserMedia({ audio: want }); flash(t("flash.micFallback"));
+  const Ctx: typeof AudioContext = window.AudioContext || (window as any).webkitAudioContext;
+  const ctx = new Ctx(), pending = { ctx, stream: null as MediaStream | null };
+  pendingMic = pending;
+  const current = () => gen === micGen;
+  const resumed = ctx.resume().catch(() => {});
+  const want = { channelCount: 1, ...cfg.mic }, micId = cfg.micId;
+  try {
+    try { pending.stream = await navigator.mediaDevices.getUserMedia({ audio: micId ? { ...want, deviceId: { exact: micId } } : want }); }
+    catch (e) {
+      if (!current()) return false;
+      // 选定的麦克风拔掉了:退回系统默认,不让整个收音失败
+      if (!micId || !["OverconstrainedError", "NotFoundError", "NotReadableError"].includes((e as Error).name)) throw e;
+      pending.stream = await navigator.mediaDevices.getUserMedia({ audio: want });
+      if (current()) flash(t("flash.micFallback"));
+    }
+    if (!current()) return false;
+    listMics();
+    await resumed;
+    if (!current()) return false;
+    ctx.resume().catch(() => {});
+    await ctx.audioWorklet.addModule(workletUrl);
+    if (!current()) return false;
+    const ms = pending.stream, src = ctx.createMediaStreamSource(ms);
+    const node = new AudioWorkletNode(ctx, "capture", { processorOptions: { cfg: gainCfg(), agc: { gain: agc.agcGain, level: agc.agcLevel } } });
+    node.port.onmessage = (e) => { if (actx === ctx) onBlock(e.data); };
+    const mute = ctx.createGain(); mute.gain.value = 0;
+    src.connect(node); node.connect(mute); mute.connect(ctx.destination);
+    watchCapture(ms, ctx);
+    stream = ms; actx = ctx; tap = node;
+    return true;
+  } finally {
+    if (pendingMic === pending) pendingMic = null;
+    // A stopped/failed request still owns any stream that arrives after cancellation.
+    if (actx !== ctx) closeCapture(ctx, pending.stream);
   }
-  listMics();
-  await resumed; actx!.resume().catch(() => {});
-  const ctx = actx!;
-  await ctx.audioWorklet.addModule(workletUrl);
-  const src = ctx.createMediaStreamSource(stream);
-  // 每个音频图一个新节点(重采样从头开始);AGC 接着上次的状态,免得重开麦克风后倍数从 1 重新爬
-  tap = new AudioWorkletNode(ctx, "capture", { processorOptions: { cfg: gainCfg(), agc: { gain: agc.agcGain, level: agc.agcLevel } } });
-  tap.port.onmessage = (e) => { if (actx === ctx) onBlock(e.data); }; // 停止或重开后旧节点可能还有一条消息在路上
-  const mute = actx!.createGain(); mute.gain.value = 0;
-  src.connect(tap); tap.connect(mute); mute.connect(actx!.destination);
-  watchCapture(stream, actx!);
 }
 // ---------- 收音中断 ----------
 // iOS 页面隐藏时 WebKit 会把麦克风静音(WebKit bug 198307 / 226620),回到前台几秒后才 unmute 或干脆一直没声;
@@ -696,9 +722,20 @@ document.addEventListener("visibilitychange", () => {
 });
 
 async function start() {
+  if (micStarting || state.running) return;
   applySettings();
   if (!window.isSecureContext || !navigator.mediaDevices) { setStatus("status.https", "err"); flash(t("flash.https")); return; }
-  try { await startMic(); } catch (e) { console.error(e); setStatus("status.noMic", "err"); flash(t("flash.mic") + errText(e)); return; }
+  const gen = ++micGen;
+  micStarting = true;
+  $("#go").textContent = t("live.stop"); $("#go").classList.add("stop");
+  try { if (!(await startMic(gen)) || gen !== micGen) return; }
+  catch (e) {
+    if (gen === micGen) {
+      console.error(e); setStatus("status.noMic", "err"); flash(t("flash.mic") + errText(e));
+      $("#go").textContent = t("live.start"); $("#go").classList.remove("stop");
+    }
+    return;
+  } finally { if (gen === micGen) micStarting = false; }
   state.running = true; micBroken = false; lastSampleAt = performance.now(); retryDelay = RETRY_MIN; gapFrom = 0;
   $("#go").textContent = t("live.stop"); $("#go").classList.add("stop");
   keepAwake();
@@ -708,6 +745,7 @@ async function start() {
   startLiveJudge({ api: liveSpk, cfg: () => cfg, addMtCost }); // 说话人识别关着时 liveSpk() 为 null,循环空转
 }
 function stop() {
+  micGen++; micStarting = micRestarting = false;
   state.running = false;
   speechSince = 0;
   clearTimeout(reconnectTimer); reconnectTimer = undefined; asrGen++;
@@ -717,16 +755,14 @@ function stop() {
   liveAudio.stop(); wsSending = false; clockLines = new WeakSet();
   if (state.ws) { try { state.ws.close(); } catch {} state.ws = null; }
   recEnd(); // 先结束录音这一段,再停麦克风
-  if (stream) stream.getTracks().forEach((x) => x.stop());
-  if (actx) actx.close();
-  stream = actx = tap = null; agc = new Agc();
+  cancelCapture(); agc = new Agc();
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   $("#go").textContent = t("live.start"); $("#go").classList.remove("stop");
   setSignal(0); showLat();
   flushLines(); cost.flush();
   setStatus("status.stopped");
 }
-$("#go").onclick = () => (isFileSess() ? (fileJob.active ? filePause() : fileStart()) : state.running ? stop() : start());
+$("#go").onclick = () => (isFileSess() ? (fileJob.active ? filePause() : fileStart()) : state.running || micStarting ? stop() : start());
 // iOS:音频上下文偶尔起不来(suspended),点一下屏幕任意处再试
 document.addEventListener("touchend", () => {
   if (!state.running) return;
@@ -757,23 +793,23 @@ setInterval(() => {
   if (performance.now() - lastRestartAt > 4000) restartMic();
 }, 1000);
 async function restartMic() {
-  if (micRestarting) return;
+  if (micRestarting || !state.running) return;
+  const gen = ++micGen;
   micRestarting = true; lastRestartAt = performance.now();
   try {
     recEnd(); // 流换了:旧段结束,新流上开新的一段
-    if (stream) stream.getTracks().forEach((x) => x.stop());
-    if (actx) actx.close().catch(() => {});
-    stream = actx = tap = null;
-    await startMic();
+    cancelCapture();
+    if (!(await startMic(gen)) || gen !== micGen || !state.running) return;
     lastSampleAt = performance.now();
     recBegin(stream);
     // 识别连接还开着就接着用;断了(或正在退避)就马上重连
     if (state.running && (!state.ws || state.ws.readyState > 1)) { clearTimeout(reconnectTimer); reconnectTimer = undefined; connect(); }
   } catch (e) {
+    if (gen !== micGen || !state.running) return;
     console.error(e);
     setStatus("status.micCant", "err");
     if ((e as Error).name === "NotAllowedError") flash(t("flash.mic") + errText(e));
-  } finally { micRestarting = false; }
+  } finally { if (gen === micGen) micRestarting = false; }
 }
 
 // ---------- 视图切换 ----------
@@ -877,7 +913,7 @@ async function setupFileView() {
   document.body.classList.toggle("filemode", on);
   $("#playerBox").hidden = $("#fileBar").hidden = !on;
   recUi();
-  if (!on) { $("#go").textContent = t(state.running ? "live.stop" : "live.start"); return; }
+  if (!on) { $("#go").textContent = t(state.running || micStarting ? "live.stop" : "live.start"); return; }
   const ss = state.curSess!;
   if (!state.mediaBlob || fileJob.sid !== ss.id) { state.mediaBlob = await loadMedia(ss.id) || (state.mediaBlob && state.mediaBlob.name === ss.file!.name && fileJob.sid == null ? state.mediaBlob : null); fileJob.sid = ss.id; fileJob.pcm = null; }
   if (state.curSess !== ss) return;
@@ -1170,7 +1206,7 @@ $("#closeSettings").onclick = () => {
 $("#uiLang").onchange = () => {
   setUiLang($("#uiLang").value); store.set("uiLang", getUiLang());
   applyI18n(); applySettings(); listMics(); setStatus(statusKey, statusKind, statusExtra); setFollow(follow); showLat();
-  $("#go").textContent = t(state.running ? "live.stop" : "live.start");
+  $("#go").textContent = t(state.running || micStarting ? "live.stop" : "live.start");
   recUi(); refreshTemplate(); if (state.view === "home") renderSessions(); if (state.view === "tpl") renderHome();
 };
 ["#asrModel", "#mtModel", "#ctModel"].forEach((s) => $(s).addEventListener("change", showModelHints));
@@ -1223,7 +1259,7 @@ $("#recap").onclick = async (e: MouseEvent) => {
 
 // ---------- 启动 ----------
 // init* 必须在下面第一个 await 之前调用:在那之前模块代码同步执行,点击等事件回调插不进来,不会用到还没注入依赖的模块
-initSessions({ AUDIO_DEFAULTS, blankTemplate, allTemplates, getTemplate, loadSettings, stop, fileJob, filePause, flushLines, restoreLines, liveSpkSession, loadMemo, spkPanel, history, queue, sessionConfig, bumpGen, show });
+initSessions({ AUDIO_DEFAULTS, blankTemplate, allTemplates, getTemplate, loadSettings, stop, startingMic: () => micStarting, fileJob, filePause, flushLines, restoreLines, liveSpkSession, loadMemo, spkPanel, history, queue, sessionConfig, bumpGen, show });
 // 录音转文件会话:同一模板、同样的语言
 initRecord({ saveSessions, getStream: () => stream, audioNow: () => liveAudio.now(), openSession: (id) => void switchSession(id).then((ok) => ok && show("live")), toFileSession: async (live, f) => { const ss = newFileSession(live.tplId, f, { source: live.source, target: live.target, fromLive: live.id }); await attachMedia(ss, f); return ss; } });
 initTranslate({ queue, history, sessKey, curGen, renderLine, addMtCost, lat, mtHist, diag, showLat });
@@ -1247,7 +1283,7 @@ $("#loginForm").onsubmit = async (e: Event) => {
 };
 // 退出:服务器模板按名字存,本机缓存也清掉;刷新后 /config 401,弹登录框
 $("#logout").onclick = async () => {
-  if (state.running) stop();
+  if (state.running || micStarting) stop();
   await api.logout().catch((e) => console.warn(e));
   store.set("srvTemplates", null); store.set("srvCaps", null); location.reload();
 };
