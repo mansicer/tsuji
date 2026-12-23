@@ -23,7 +23,10 @@ export function tplCache(perUser = 20, maxChars = 32 * 1048576) {
       const m = touch(user);
       if (m.has(h)) drop(user, m, h);
       users.set(user, m); // drop 可能把空的用户删了
-      const n = tplCanon(tpl).length; m.set(h, { tpl, n }); total += n;
+      // Keep only the fields represented by the canonical hash/size accounting.
+      const { name, source, target, description, style, asrPrompt, glossary } = tpl;
+      const cached = { name, source, target, description, style, asrPrompt, glossary };
+      const n = tplCanon(cached).length; m.set(h, { tpl: cached, n }); total += n;
       if (m.size > perUser) drop(user, m, m.keys().next().value!);
       while (total > maxChars && users.size) { const [u, um] = users.entries().next().value!; drop(u, um, um.keys().next().value!); }
     },

@@ -164,6 +164,14 @@ describe("tplCache", () => {
     c.put("u", "1", { name: "a" }); // 重复放同一个哈希不重复计数
     expect(c.size().entries).toBe(3);
   });
+  it("缓存只保留计入哈希的模板字段", () => {
+    const c = tplCache(20, 100);
+    const original = { name: "a", extra: "x".repeat(1000) };
+    c.put("u", tplHash(original), original);
+    expect(c.get("u", tplHash(original))).toEqual({ name: "a" });
+    expect(c.get("u", tplHash(original))).not.toHaveProperty("extra");
+    expect(c.size().chars).toBe(tplCanon(original).length);
+  });
   it("服务器哈希和浏览器 crypto.subtle 算的一致", async () => {
     const t = { name: "Show", source: "ja", target: "zh-Hans", glossary: "a | | b", description: "含 emoji 😀 和引号 \"" };
     const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tplCanon(t))));
