@@ -23,7 +23,7 @@ export interface SpeakerDeps {
   sget(k: string, d: string): string;
   sset(k: string, v: string | null): void;
   /** 文件翻译的任务状态:分析时要知道是否在跑,并复用 / 缓存提取好的 PCM */
-  fileJob: { active: boolean; phase: string; pcm: Int16Array | null };
+  fileJob: { active: boolean; phase: string; sid: string | null; pcm: Int16Array | null };
   /** extractPcm 的进度回调(写进 fileJob,和文件翻译进度条共用) */
   pcmCb: ExtractCallbacks;
   fileProgress(): void;
@@ -72,30 +72,43 @@ async function spkAnalyze() {
   const ss = state.curSess;
   if (!ss || spkBusy) return;
   if (D.fileJob.active) return spkMsg(t("spk.busy"));
-  if (!state.mediaBlob) return spkMsg(t("spk.needMedia"));
+  const blob = state.mediaBlob;
+  if (!blob || D.fileJob.sid !== ss.id) return spkMsg(t("spk.needMedia"));
+  const current = () => state.curSess === ss && state.mediaBlob === blob && D.fileJob.sid === ss.id && !D.fileJob.active;
   spkBusy = true; renderSpk(); spkBar(0);
   const release = holdEngine(); // 分析期间不让闲置卸载打断(和实时会话共用一个 Worker)
   try {
     spkMsg(t("spk.loadModel", { pct: 0 }));
-    await loadModel((p) => { spkBar(p); spkMsg(t("spk.loadModel", { pct: Math.round(p * 100) })); });
+    await loadModel((p) => { if (current()) { spkBar(p); spkMsg(t("spk.loadModel", { pct: Math.round(p * 100) })); } });
+    if (!current()) return;
     if (!D.fileJob.pcm) {
       spkBar(null); spkMsg(t("spk.extract"));
       const keep = D.fileJob.phase;
-      try { D.fileJob.pcm = await extractPcm(state.mediaBlob, D.pcmCb); } finally { D.fileJob.phase = keep; D.fileProgress(); }
+      try {
+        const pcm = await extractPcm(blob, {
+          onPhase: (p) => { if (current()) D.pcmCb.onPhase(p); },
+          onLoad: (p) => { if (current()) D.pcmCb.onLoad(p); },
+          onExtract: (p) => { if (current()) D.pcmCb.onExtract(p); },
+        });
+        if (!current()) return;
+        D.fileJob.pcm = pcm;
+      } finally { if (current()) { D.fileJob.phase = keep; D.fileProgress(); } }
     }
-    if (state.curSess !== ss) return;
+    if (!current()) return;
     const pcm = D.fileJob.pcm, segs = spkSegments(pcm, 24000), n = segs.length, emb = new Float32Array(n * SPK_DIM);
     // 声纹在 Worker 里算(spk/engine.ts);退回主线程时 await 不会真的把控制权还给浏览器:每 40 ms 主动让一次,页面才能响应、进度条才会刷新
     let yieldAt = performance.now();
     for (let i = 0; i < n; i++) {
-      if (state.curSess !== ss) return;
+      if (!current()) return;
       emb.set(await embed(spkResample(pcm, Math.round(segs[i][0] * 24000), Math.round(segs[i][1] * 24000))), i * SPK_DIM);
+      if (!current()) return;
       if (performance.now() - yieldAt > 40) { spkBar(i / n); spkMsg(t("spk.embed", { i, n })); await new Promise((r) => setTimeout(r, 0)); yieldAt = performance.now(); }
     }
+    if (!current()) return;
     const old = state.spk && state.spk.sid === ss.id ? state.spk : null;
     state.spk = { sid: ss.id, segs: Float32Array.from(segs.flat()), emb, n, cents: old ? old.cents : null, names: old ? old.names : [] };
     spkRecluster(true); spkSave();
-  } catch (e: any) { console.error(e); spkMsg(t("spk.err", { m: errText(e) })); } // any:catch 到的可能是任何值
+  } catch (e: any) { if (current()) { console.error(e); spkMsg(t("spk.err", { m: errText(e) })); } } // any:catch 到的可能是任何值
   finally { release(); spkBusy = false; spkBar(null); if (state.curSess === ss) renderSpk(); }
 }
 // 分组:长片段聚类(最多取最长的 600 段),太小的组(少于 3 段且不到 3%)并进最近的组;组按总时长排序。
