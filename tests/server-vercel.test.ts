@@ -224,6 +224,18 @@ describe("/creator 没有中转", () => {
 });
 
 describe("Vercel 函数", () => {
+  it("平台预解析的 JSON 对象和字符串同样按字节限制大小", async () => {
+    const h = createHandler(base({ defaultUser: "dev" }));
+    const body = { model: "gpt-6-luna", tpl: { name: "界".repeat(800000) } };
+    for (const parsed of [body, JSON.stringify(body), Buffer.from(JSON.stringify(body))]) {
+      const s = createServer((req, res) => { req.resume(); req.on("end", () => { (req as any).body = parsed; void h(req, res); }); });
+      servers.push(s);
+      await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+      const r = await jpost(`http://127.0.0.1:${(s.address() as AddressInfo).port}/translate`, {});
+      expect(r.status).toBe(413);
+    }
+    expect(seen).toHaveLength(0);
+  });
   it("createHandler 接受平台已解析好的 req.body(对象、字符串或 Buffer)", async () => {
     const h = createHandler(base({ defaultUser: "dev", textKey: "k" }));
     reply = (_s, res) => json(res, { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, src: "a", tgt: "b" }], memory: { add: [], drop: [] } }) } }] });
