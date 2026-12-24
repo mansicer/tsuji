@@ -24,7 +24,7 @@ export interface ServerOpts {
   /** key 文件优先,其次 textKey / realtimeKey(环境变量) */
   textApi: string; textKeyFile?: string; textKey?: string;
   realtimeApi: string; realtimeKeyFile?: string; realtimeKey?: string;
-  userHeader: string; defaultUser?: string;
+  userHeader?: string; defaultUser?: string;
   modelsFile?: string;
   accessPassword?: string; authSecret?: string;
   asrMode?: "relay" | "token";
@@ -49,7 +49,7 @@ export function optsFromEnv(env = process.env): ServerOpts {
     dataDir: env.VERCEL ? undefined : env.DATA_DIR || "./data", redis: redisFromEnv(env),
     textApi: env.TEXT_API || "https://api.openai.com/v1", textKeyFile: env.TEXT_API_KEY_FILE || undefined, textKey: env.TEXT_API_KEY || key,
     realtimeApi: env.REALTIME_API || "https://api.openai.com/v1", realtimeKeyFile: env.REALTIME_API_KEY_FILE || undefined, realtimeKey: env.REALTIME_API_KEY || key,
-    userHeader: env.USER_HEADER || "Remote-User", defaultUser: env.DEFAULT_USER || undefined,
+    userHeader: env.USER_HEADER?.trim() || undefined, defaultUser: env.DEFAULT_USER || undefined,
     modelsFile: env.MODELS_FILE || undefined,
     accessPassword: env.ACCESS_PASSWORD || undefined, authSecret: env.AUTH_SECRET || undefined,
     asrMode: env.ASR_MODE === "token" || env.ASR_MODE === "relay" ? env.ASR_MODE : env.VERCEL ? "token" : "relay",
@@ -99,13 +99,15 @@ function core(o: ServerOpts) {
     if (typeof m !== "string" || !(await models()).models[role].includes(m)) throw new HttpError(400, `model not allowed: ${String(m)}`);
     return m;
   }
-  /** 用户:USER_HEADER → 会话 cookie → DEFAULT_USER */
+  /** Password, explicitly configured trusted proxy, or local dev; never mix identities. */
   function userOf(req: IncomingMessage): string | null {
+    if (skey) return verifySession(skey, readCookie(req.headers.cookie, COOKIE));
+    if (o.defaultUser) return o.defaultUser;
+    if (!o.userHeader) return null;
     const h = req.headers[o.userHeader.toLowerCase()];
-    const u = (Array.isArray(h) ? h[0] : h)?.trim();
-    return u || (skey ? verifySession(skey, readCookie(req.headers.cookie, COOKIE)) : null) || o.defaultUser || null;
+    return typeof h === "string" ? h.trim() || null : null;
   }
-  const unauth = () => new HttpError(401, o.accessPassword ? "not logged in" : `server not configured: set ACCESS_PASSWORD, or put an auth proxy that sets the ${o.userHeader} header in front`, o.accessPassword ? { login: true } : { setup: true });
+  const unauth = () => new HttpError(401, o.accessPassword ? "not logged in" : "server not configured: set ACCESS_PASSWORD, or explicitly set USER_HEADER behind a trusted auth proxy", o.accessPassword ? { login: true } : { setup: true });
 
   // ---------- 上游 ----------
   async function post(base: string, key: string, path: string, body: unknown, extra: Record<string, string> = {}, signal?: AbortSignal): Promise<Response> {

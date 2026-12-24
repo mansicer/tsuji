@@ -21,8 +21,8 @@ Environment variables:
 | `TEXT_API_KEY_FILE` | — | file holding the bearer key for `TEXT_API` (optional) |
 | `REALTIME_API` | `https://api.openai.com/v1` | base for the Realtime WebSocket |
 | `REALTIME_API_KEY_FILE` | — | file holding the bearer key for Realtime |
-| `USER_HEADER` | `Remote-User` | header carrying the logged-in user (set by the auth proxy) |
-| `DEFAULT_USER` | — | user name when the header is missing (dev only); without it such requests get 401 |
+| `USER_HEADER` | — | explicitly configure the trusted auth proxy’s identity header (e.g. `Remote-User`); the origin must not be reachable without that proxy |
+| `DEFAULT_USER` | — | fixed user, for local development only |
 | `MODELS_FILE` | — | optional JSON overriding the model lists/defaults of `GET /config` |
 
 Key files are read at request time (rotation needs no restart) and never logged.
@@ -91,7 +91,7 @@ The same server code runs in two places:
 | | Self-hosted (`node dist-server/tsuji-server.mjs`) | Vercel (one-click example) |
 |---|---|---|
 | Entry | `server/main.ts` (`createApp` → `http.Server`) | `api/index.ts`: a Vercel Node function wrapping the same request handler; `vercel.json` rewrites `/api/(.*)` to it with the `/api` prefix stripped before routing |
-| Login | auth proxy sets `USER_HEADER` | `ACCESS_PASSWORD` (see below) |
+| Login | configure `USER_HEADER` behind an auth proxy | `ACCESS_PASSWORD` (see below) |
 | ASR | `/asr` WebSocket relay (`ASR_MODE=relay`, default) | `ASR_MODE=token`: `POST /asr/token`, the browser connects to OpenAI with a short-lived client secret |
 | Server templates | files in `DATA_DIR` | Upstash Redis over REST if `KV_REST_API_URL`+`KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_URL`+`UPSTASH_REDIS_REST_TOKEN`) are set; otherwise server templates are disabled |
 | Text upstream | `TEXT_API` (e.g. a ChatGPT-subscription relay) | `TEXT_API` default `https://api.openai.com/v1` |
@@ -104,11 +104,11 @@ Extra environment variables:
 | Name | Meaning |
 |---|---|
 | `OPENAI_API_KEY` | key used for both upstreams when no key file is given (`TEXT_API_KEY` / `REALTIME_API_KEY` override per upstream). Key files win over env vars |
-| `ACCESS_PASSWORD` | if set, requests without `USER_HEADER` must carry a valid session cookie from `POST /login` |
+| `ACCESS_PASSWORD` | if set, requests must carry a valid session cookie from `POST /login` (identity headers are ignored) |
 | `AUTH_SECRET` | HMAC secret for the session cookie (default: derived from `ACCESS_PASSWORD`, so changing the password logs everyone out) |
 | `ASR_MODE` | `relay` (default when not on Vercel) or `token` (default when `process.env.VERCEL` is set) |
 
-User resolution order: `USER_HEADER` → valid session cookie → `DEFAULT_USER` → 401. Without `ACCESS_PASSWORD`, `USER_HEADER` and `DEFAULT_USER`, every request is 401 (a deployment is never open by accident; the Vercel button makes `ACCESS_PASSWORD` required).
+Authentication modes are exclusive. If `ACCESS_PASSWORD` is set, only a valid session cookie identifies the user. Otherwise `DEFAULT_USER` selects a fixed local development user, or explicitly setting `USER_HEADER` selects trusted-proxy authentication. With none configured, every request is 401. Existing self-hosted deployments must explicitly configure `USER_HEADER=Remote-User` (already in the example service). Never expose a trusted-proxy or development origin directly; the proxy must authenticate each request and overwrite the identity header.
 
 ### Additions to `GET /config`
 `{ ..., asrMode: "relay" | "token", serverTemplates: boolean, login: boolean, asrBinary: boolean }` — `login` = this deployment uses password login (so the client can show a logout button); `asrBinary` = the `/asr` relay accepts binary PCM16 frames (only meaningful with `asrMode: "relay"`; missing means send JSON `input_audio_buffer.append` text frames). `/config` itself answers 401 `{ error, login: true }` when not logged in and password login is available, so the client knows to show the login form. When no sign-in method is configured at all (no `ACCESS_PASSWORD`, no user header, no `DEFAULT_USER`), every 401 carries `setup: true` instead and the client shows a persistent notice telling the deployer to set `ACCESS_PASSWORD`.
