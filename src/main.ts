@@ -875,6 +875,7 @@ async function loadLineStore() {
     if (changed) saveSessions();
   } catch (e) { console.warn("legacy subtitle migration skipped", e); }
 }
+let mediaLoadGen = 0, attachGen = 0;
 let mediaUrl: string | null = null, pickFor: { tplId?: string; reattach?: string } | null = null;
 // 先直接存 File;Safari 无痕模式等不让存 Blob 时,300 MB 以内改存 ArrayBuffer
 async function storeMedia(id: string, f: File): Promise<boolean> {
@@ -896,10 +897,15 @@ function newFileSession(tplId: string, f: File, extra: Partial<Session> = {}): S
 }
 // 文件存进本地,切到这个会话
 async function attachMedia(ss: Session, f: File): Promise<void> {
-  state.mediaBlob = f; fileJob.pcm = null; fileJob.sid = null;
+  const gen = ++attachGen;
   ss.file!.stored = await storeMedia(ss.id, f);
   if (!ss.file!.stored) flash(t("file.noStore"));
-  saveSessions(); if (!(await switchSession(ss.id))) return; show("live");
+  saveSessions();
+  if (gen !== attachGen || !(await switchSession(ss.id)) || gen !== attachGen) return;
+  if (fileJob.active) filePause();
+  mediaLoadGen++; fileGen++;
+  state.mediaBlob = f; fileJob.sid = ss.id; fileJob.pcm = null; fileJob.total = fileJob.pos = 0;
+  show("live");
   if (ss.done) spkAuto(ss);
 }
 $("#mediaFile").onchange = async () => {
@@ -909,13 +915,21 @@ $("#mediaFile").onchange = async () => {
   await attachMedia(ss, f);
 };
 async function setupFileView() {
-  const on = isFileSess();
+  const gen = ++mediaLoadGen, on = isFileSess();
+  $("#go").disabled = false;
   document.body.classList.toggle("filemode", on);
   $("#playerBox").hidden = $("#fileBar").hidden = !on;
   recUi();
   if (!on) { $("#go").textContent = t(state.running || micStarting ? "live.stop" : "live.start"); return; }
   const ss = state.curSess!;
-  if (!state.mediaBlob || fileJob.sid !== ss.id) { state.mediaBlob = await loadMedia(ss.id) || (state.mediaBlob && state.mediaBlob.name === ss.file!.name && fileJob.sid == null ? state.mediaBlob : null); fileJob.sid = ss.id; fileJob.pcm = null; }
+  if (!state.mediaBlob || fileJob.sid !== ss.id) {
+    state.mediaBlob = null; fileJob.sid = null; fileJob.pcm = null; fileJob.total = fileJob.pos = 0;
+    $("#playerBox").hidden = true; $("#go").disabled = true;
+    const blob = await loadMedia(ss.id);
+    if (gen !== mediaLoadGen || state.curSess !== ss) return;
+    state.mediaBlob = blob; fileJob.sid = ss.id;
+    $("#go").disabled = false;
+  }
   if (state.curSess !== ss) return;
   const p = $("#player");
   if (mediaUrl) URL.revokeObjectURL(mediaUrl);
@@ -954,7 +968,9 @@ function fileConfig() {
 async function fileStart() {
   const ss = state.curSess!;
   applySettings();
-  if (!state.mediaBlob) { $("#reattach").click(); return; }
+  if (fileJob.sid !== ss.id) return; // this session is still loading its own media
+  const blob = state.mediaBlob;
+  if (!blob) { $("#reattach").click(); return; }
   if (ss.done && !$("#go").dataset.armed) { // 重新处理会清空字幕:先确认
     $("#go").dataset.armed = "1"; $("#go").textContent = t("file.redoSure");
     setTimeout(() => { delete $("#go").dataset.armed; setGoFile(); }, 3000); return;
@@ -965,10 +981,19 @@ async function fileStart() {
     $("#log").replaceChildren(); state.lineStore.set(sessKey(), null); ss.progress = 0; ss.done = false; ss.count = 0; saveSessions(); setMemo([]);
   }
   fileJob.active = true; fileJob.err = ""; setGoFile(); setStatus("status.processing", "on"); keepAwake();
+  const gen = ++fileGen, current = () => gen === fileGen && fileJob.active && state.curSess === ss && state.mediaBlob === blob && fileJob.sid === ss.id;
   try {
-    if (!fileJob.pcm) fileJob.pcm = await extractPcm(state.mediaBlob, pcmCb);
-  } catch (e) { console.error(e); fileJob.active = false; fileJob.phase = "error"; fileJob.err = errText(e); setGoFile(); fileProgress(); setStatus("status.paused", "err"); return; }
-  if (!fileJob.active || state.curSess !== ss) return;
+    if (!fileJob.pcm) {
+      const pcm = await extractPcm(blob, {
+        onPhase: (p) => { if (current()) pcmCb.onPhase(p); },
+        onLoad: (p) => { if (current()) pcmCb.onLoad(p); },
+        onExtract: (p) => { if (current()) pcmCb.onExtract(p); },
+      });
+      if (!current()) return;
+      fileJob.pcm = pcm;
+    }
+  } catch (e) { if (!current()) return; console.error(e); fileJob.active = false; fileJob.phase = "error"; fileJob.err = errText(e); setGoFile(); fileProgress(); setStatus("status.paused", "err"); return; }
+  if (!current()) return;
   fileJob.total = fileJob.pcm!.length / 24; ss.file!.duration = fileJob.total; saveSessions();
   fileJob.from = fileJob.pos = Math.min(ss.progress || 0, fileJob.total); fileJob.items = {}; fileJob.pending = 0; fileJob.forcedAt = []; fileJob.commitEnd = null; fileJob.lastEnd = fileJob.from; fileJob.speakFrom = null; fileJob.phase = "run";
   fileConnect(ss);
@@ -990,6 +1015,7 @@ function fileBind(ws2: WebSocket, ss: Session, c: ReturnType<typeof fileConfig>)
   J.ws = ws2;
   ws2.onopen = () => { api.updateAsr(ws2, c); J.t0 = performance.now(); J.lastEvt = performance.now(); filePump(ws2, ss); };
   ws2.onmessage = (ev) => {
+    if (J.ws !== ws2 || !J.active || state.curSess !== ss) return;
     let m: any; try { m = JSON.parse(ev.data); } catch { return; } // 服务端事件的 JSON
     J.lastEvt = performance.now();
     if (m.type === "input_audio_buffer.speech_started") { (J.items[m.item_id] ||= {}).s = off + m.audio_start_ms; J.speakFrom = off + m.audio_start_ms; J.pending++; }
@@ -1063,6 +1089,7 @@ function fileFinish(ss: Session): void {
   spkAfterFile(ss); // 开着说话人识别:自动识别;之前识别过:先按已有声纹结果标注新字幕,GPT 判定重做
 }
 function filePause(isErr?: boolean): void {
+  fileGen++;
   const J = fileJob;
   J.active = false; try { J.ws && J.ws.close(); } catch {} J.ws = null;
   J.phase = isErr ? "error" : "paused";

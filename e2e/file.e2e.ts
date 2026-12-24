@@ -48,6 +48,44 @@ test("processing a file again replaces the previous pass", async ({ page }) => {
   expect(JSON.parse(await page.evaluate((k) => localStorage.getItem(k) || "[]", "jls.smemo." + id))).toEqual(["note from 二回目"]);
 });
 
+test("switching file sessions invalidates a late PCM extraction", async ({ page }) => {
+  await page.addInitScript(() => {
+    const d = Object.getOwnPropertyDescriptor(Worker.prototype, "onmessage")!;
+    let delayed = false;
+    Object.defineProperty(Worker.prototype, "onmessage", {
+      configurable: true, get: d.get,
+      set(fn: (e: MessageEvent) => void) {
+        d.set!.call(this, (e: MessageEvent) => {
+          if (!delayed && e.data?.type === "READ_FILE") {
+            delayed = true;
+            (window as any).__releaseOldPcm = () => fn.call(this, e);
+          } else fn.call(this, e);
+        });
+      },
+    });
+  });
+  await openApp(page);
+  const select = async (duration: number) => {
+    await page.evaluate(() => window.__t.setPickFor({ tplId: "general" }));
+    await page.setInputFiles("#mediaFile", { name: "clip.wav", mimeType: "audio/wav", buffer: wav(duration) });
+  };
+  await select(1);
+  await page.waitForFunction(() => localStorage.getItem("jls.curSession") !== "sA");
+  const first = await page.evaluate(() => localStorage.getItem("jls.curSession"));
+  await page.click("#go");
+  await page.waitForFunction(() => !!(window as any).__releaseOldPcm, undefined, { timeout: 45_000 });
+  await select(3);
+  await page.waitForFunction((id) => localStorage.getItem("jls.curSession") !== id, first);
+  await page.click("#go");
+  await page.evaluate(() => (window as any).__releaseOldPcm());
+  await page.waitForFunction(() => window.__ws?.sent.some((m: string) => m.includes("input_audio_buffer.append")), undefined, { timeout: 45_000 });
+  expect(await page.evaluate(() => {
+    const id = localStorage.getItem("jls.curSession");
+    return JSON.parse(localStorage.getItem("jls.sessions")!).find((s: any) => s.id === id).file.duration;
+  })).toBe(3000);
+  expect(await page.evaluate(() => window.__wss.length)).toBe(1);
+});
+
 test("file translation waits for the outgoing audio queue to drain", async ({ page }) => {
   await openApp(page);
   await page.evaluate(() => window.__t.setPickFor({ tplId: "general" }));

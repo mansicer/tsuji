@@ -5,6 +5,13 @@ import ffmpegWasm from "@ffmpeg/core/wasm?url";
 
 // ffmpeg.wasm 核心(约 32 MB)随页面同源发布,首次用到时才加载,之后走浏览器缓存
 let ffmpegP: Promise<FFmpeg> | null = null;
+// The shared worker has fixed mount/output paths; entire operations must not overlap.
+let ffmpegQueue: Promise<unknown> = Promise.resolve();
+function serialFfmpeg<T>(run: () => Promise<T>): Promise<T> {
+  const next = ffmpegQueue.then(run);
+  ffmpegQueue = next.catch(() => {});
+  return next;
+}
 // 带进度下载(用于 32 MB 的 ffmpeg 核心和 28 MB 的声纹模型);已缓存时很快走完
 export async function fetchProgress(url: string, onPct: ((p: number) => void) | null | undefined, guess: number): Promise<Uint8Array<ArrayBuffer>> {
   const res = await fetch(url);
@@ -34,39 +41,43 @@ export interface ExtractCallbacks {
 }
 // 提取成 24 kHz 单声道 16 位 PCM
 export async function extractPcm(blob: Blob, cb: ExtractCallbacks): Promise<Int16Array> {
-  cb.onPhase("loading");
-  const ff = await loadFfmpeg((p) => cb.onLoad(p));
-  cb.onPhase("extract");
-  const onP = ({ progress }: { progress: number }) => cb.onExtract(Math.max(0, Math.min(1, progress || 0)));
-  ff.on("progress", onP);
-  try {
-    await ff.createDir("/in").catch(() => {});
-    await ff.mount("WORKERFS" as FFFSType, { blobs: [{ name: "input", data: blob }] }, "/in");
-    const rc = await ff.exec(["-i", "/in/input", "-vn", "-ac", "1", "-ar", "24000", "-f", "s16le", "/out.pcm"]);
-    if (rc !== 0) throw new Error("ffmpeg " + rc);
-    const d = await ff.readFile("/out.pcm") as Uint8Array; await ff.deleteFile("/out.pcm").catch(() => {});
-    return new Int16Array(d.buffer, d.byteOffset, d.byteLength >> 1);
-  } finally { ff.off("progress", onP); await ff.unmount("/in").catch(() => {}); }
+  return serialFfmpeg(async () => {
+    cb.onPhase("loading");
+    const ff = await loadFfmpeg((p) => cb.onLoad(p));
+    cb.onPhase("extract");
+    const onP = ({ progress }: { progress: number }) => cb.onExtract(Math.max(0, Math.min(1, progress || 0)));
+    ff.on("progress", onP);
+    try {
+      await ff.createDir("/in").catch(() => {});
+      await ff.mount("WORKERFS" as FFFSType, { blobs: [{ name: "input", data: blob }] }, "/in");
+      const rc = await ff.exec(["-i", "/in/input", "-vn", "-ac", "1", "-ar", "24000", "-f", "s16le", "/out.pcm"]);
+      if (rc !== 0) throw new Error("ffmpeg " + rc);
+      const d = await ff.readFile("/out.pcm") as Uint8Array;
+      return new Int16Array(d.buffer, d.byteOffset, d.byteLength >> 1);
+    } finally { ff.off("progress", onP); await ff.deleteFile("/out.pcm").catch(() => {}); await ff.unmount("/in").catch(() => {}); }
+  });
 }
 // 录音的几段(各自是完整的 webm / mp4,时间戳都从 0 起,不能直接拼字节)接成一个文件:concat 滤镜解码后重新编码。
 // 和录音同格式:webm 用 Opus(Chromium 不一定能解 AAC),Safari 录的 mp4 用 AAC。
 // 各段采样率、声道可能不同(中途换蓝牙耳机、channelCount: 1 没生效),先各自统一成 48 kHz 单声道再接
 export async function concatAudio(blobs: Blob[], mp4: boolean, onLoad: (p: number) => void, onP: (p: number) => void): Promise<Blob> {
-  const ff = await loadFfmpeg(onLoad);
-  const prog = ({ progress }: { progress: number }) => onP(Math.max(0, Math.min(1, progress || 0)));
-  const out = mp4 ? "/rec.m4a" : "/rec.webm";
-  ff.on("progress", prog);
-  try {
-    await ff.createDir("/rec").catch(() => {});
-    await ff.mount("WORKERFS" as FFFSType, { blobs: blobs.map((data, i) => ({ name: "p" + i, data })) }, "/rec");
-    const ins = blobs.flatMap((_, i) => ["-i", "/rec/p" + i]);
-    const f = blobs.map((_, i) => `[${i}:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=mono[n${i}];`).join("")
-      + blobs.map((_, i) => `[n${i}]`).join("") + `concat=n=${blobs.length}:v=0:a=1[a]`;
-    const rc = await ff.exec([...ins, "-filter_complex", f, "-map", "[a]", "-ac", "1", "-ar", "48000", ...(mp4 ? ["-c:a", "aac", "-b:a", "48k"] : ["-c:a", "libopus", "-b:a", "32k"]), out]);
-    if (rc !== 0) throw new Error("ffmpeg " + rc);
-    const d = await ff.readFile(out) as Uint8Array; await ff.deleteFile(out).catch(() => {});
-    return new Blob([d as Uint8Array<ArrayBuffer>], { type: mp4 ? "audio/mp4" : "audio/webm" });
-  } finally { ff.off("progress", prog); await ff.unmount("/rec").catch(() => {}); }
+  return serialFfmpeg(async () => {
+    const ff = await loadFfmpeg(onLoad);
+    const out = mp4 ? "/rec.m4a" : "/rec.webm";
+    const prog = ({ progress }: { progress: number }) => onP(Math.max(0, Math.min(1, progress || 0)));
+    ff.on("progress", prog);
+    try {
+      await ff.createDir("/rec").catch(() => {});
+      await ff.mount("WORKERFS" as FFFSType, { blobs: blobs.map((data, i) => ({ name: "p" + i, data })) }, "/rec");
+      const ins = blobs.flatMap((_, i) => ["-i", "/rec/p" + i]);
+      const f = blobs.map((_, i) => `[${i}:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=mono[n${i}];`).join("")
+        + blobs.map((_, i) => `[n${i}]`).join("") + `concat=n=${blobs.length}:v=0:a=1[a]`;
+      const rc = await ff.exec([...ins, "-filter_complex", f, "-map", "[a]", "-ac", "1", "-ar", "48000", ...(mp4 ? ["-c:a", "aac", "-b:a", "48k"] : ["-c:a", "libopus", "-b:a", "32k"]), out]);
+      if (rc !== 0) throw new Error("ffmpeg " + rc);
+      const d = await ff.readFile(out) as Uint8Array;
+      return new Blob([d as Uint8Array<ArrayBuffer>], { type: mp4 ? "audio/mp4" : "audio/webm" });
+    } finally { ff.off("progress", prog); await ff.deleteFile(out).catch(() => {}); await ff.unmount("/rec").catch(() => {}); }
+  });
 }
 // 一段里有几句就拆开,时间按字数比例分;只有标点的句子丢掉(它占的时间也不分给别的句子)
 export function splitTimed(text: string, s: number, e: number, cjkSource: boolean): { text: string; s: number; e: number }[] {
