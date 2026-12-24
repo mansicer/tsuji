@@ -347,8 +347,19 @@ export function createApp(o: ServerOpts): Server {
     })().catch((e) => { console.error("asr upgrade:", (e as Error).message); reject(sock, 500, "Internal Server Error"); });
   });
   function relay(client: WebSocket, model: string, key: string) {
-    const up = new WebSocket(wsBase(o.realtimeApi) + "/realtime?intent=transcription", { headers: key ? { Authorization: "Bearer " + key } : {} });
+    const maxQueued = 16 * MB, maxFrames = 1024;
+    const up = new WebSocket(wsBase(o.realtimeApi) + "/realtime?intent=transcription", {
+      headers: key ? { Authorization: "Bearer " + key } : {}, handshakeTimeout: 10_000, maxPayload: 16 * MB,
+    });
     const buf: [RawData, boolean][] = [];
+    let queued = 0;
+    const size = (data: RawData | string) => typeof data === "string" ? Buffer.byteLength(data) : Array.isArray(data) ? data.reduce((n, x) => n + x.byteLength, 0) : data.byteLength;
+    const clear = () => { buf.length = 0; queued = 0; };
+    const overloaded = () => {
+      clear();
+      if (client.readyState === WebSocket.OPEN) client.close(1013, "relay busy");
+      up.terminate();
+    };
     const closeCode = (c: number) => (c >= 1000 && c <= 4999 && c !== 1004 && c !== 1005 && c !== 1006 && c !== 1015 ? c : 1011);
     const force = (data: RawData, bin: boolean): [RawData | string, boolean] => {
       // 二进制帧是 PCM16 音频(asrBinary):客户端省掉逐帧 base64 和 JSON,这里包成 append 再给上游
@@ -363,13 +374,32 @@ export function createApp(o: ServerOpts): Server {
       } catch { /* 不是 JSON 就原样转 */ }
       return [data, bin];
     };
-    client.on("message", (data, bin) => { if (up.readyState === WebSocket.OPEN) up.send(...sendArgs(force(data, bin))); else buf.push([data, bin]); });
-    up.on("open", () => { for (const [d, b] of buf.splice(0)) up.send(...sendArgs(force(d, b))); });
-    up.on("message", (data, bin) => { if (client.readyState === WebSocket.OPEN) client.send(data, { binary: bin }); });
+    const sendUp = (d: RawData, b: boolean) => {
+      const frame = force(d, b);
+      if (up.bufferedAmount + size(frame[0]) > maxQueued) { overloaded(); return false; }
+      up.send(...sendArgs(frame)); return true;
+    };
+    client.on("message", (data, bin) => {
+      if (client.readyState !== WebSocket.OPEN) return;
+      if (up.readyState === WebSocket.OPEN) sendUp(data, bin);
+      else if (up.readyState === WebSocket.CONNECTING) {
+        if (buf.length >= maxFrames || queued + size(data) > maxQueued) return overloaded();
+        queued += size(data); buf.push([data, bin]);
+      }
+    });
+    up.on("open", () => {
+      for (const [d, b] of buf) { if (!sendUp(d, b)) break; }
+      clear();
+    });
+    up.on("message", (data, bin) => {
+      if (client.readyState !== WebSocket.OPEN) return;
+      if (client.bufferedAmount + size(data) > maxQueued) return overloaded();
+      client.send(data, { binary: bin });
+    });
     up.on("close", (c, r) => { if (client.readyState <= WebSocket.OPEN) client.close(closeCode(c), r.toString().slice(0, 120)); });
     up.on("unexpected-response", (_req, r) => { if (client.readyState <= WebSocket.OPEN) client.close(r.statusCode === 401 || r.statusCode === 403 ? 4001 : 1011, `upstream ${r.statusCode}`); up.terminate(); });
     up.on("error", (e) => { if (client.readyState <= WebSocket.OPEN) client.close(1011, e.message.slice(0, 120)); });
-    client.on("close", () => { if (up.readyState === WebSocket.CONNECTING) up.terminate(); else if (up.readyState === WebSocket.OPEN) up.close(); });
+    client.on("close", () => { clear(); if (up.readyState === WebSocket.CONNECTING) up.terminate(); else if (up.readyState === WebSocket.OPEN) up.close(); });
     client.on("error", () => up.terminate());
   }
   const sendArgs = ([d, bin]: [RawData | string, boolean]): [RawData | string, { binary: boolean }] => [d, { binary: bin }];
