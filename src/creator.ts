@@ -31,10 +31,13 @@ let deps: CreatorDeps;
 const CREATOR_TURNS = 10;
 export let creator: Creator = store.json("creator", null) || { editId: null, draft: null, msgs: [] };
 let creatorBusy = false, glossTextMode = false;
+let activeTurn: AbortController | null = null;
+function cancelTurn() { activeTurn?.abort(); activeTurn = null; }
 function saveCreator() { store.set("creator", JSON.stringify(creator)); }
 function blankDraft(): Draft { return { name: "", source: "ja", target: getUiLang() === "zh" ? "zh-Hans" : "en", description: "", style: "", asrPrompt: "", spkNotes: "", glossary: "" }; }
 /** 打开创建页:tp 为 null 时新建,否则编辑该模板(从模板列表和设置面板调用) */
 export function openCreator(tp: Template | null): void {
+  cancelTurn();
   const d = tp ? { name: tp.name, source: tp.source, target: tp.target, description: tp.description || "", style: tp.style || "", asrPrompt: tp.asrPrompt || "", spkNotes: tp.spkNotes || "", glossary: tp.glossary || "" } : blankDraft();
   creator = { editId: tp ? tp.id : null, scope: tp ? tp.scope || "local" : "server", draft: d, msgs: [{ role: "note", text: tp ? t("create.welcomeEdit", { name: tp.name }) : t("create.welcome") }] };
   creatorBusy = false;
@@ -135,11 +138,13 @@ function newJobId(): string {
   while (s.length < 24) s += Math.random().toString(36).slice(2);
   return s.slice(0, 24);
 }
-function waitVisible(): Promise<void> {
-  if (typeof document === "undefined" || document.visibilityState !== "hidden") return Promise.resolve();
+function waitVisible(signal: AbortSignal): Promise<void> {
+  if (signal.aborted || typeof document === "undefined" || document.visibilityState !== "hidden") return Promise.resolve();
   return new Promise((resolve) => {
-    const onVis = () => { if (document.visibilityState === "visible") { document.removeEventListener("visibilitychange", onVis); resolve(); } };
+    const done = () => { document.removeEventListener("visibilitychange", onVis); signal.removeEventListener("abort", done); resolve(); };
+    const onVis = () => { if (document.visibilityState === "visible") done(); };
     document.addEventListener("visibilitychange", onVis);
+    signal.addEventListener("abort", done, { once: true });
   });
 }
 async function runTurn(opts: {
@@ -148,17 +153,20 @@ async function runTurn(opts: {
 }) {
   const { body, model, jobId, files, startedAt } = opts;
   let { startedOnServer } = opts;
+  cancelTurn();
+  const ctl = activeTurn = new AbortController();
   let settled = false; // 这一轮已经有结果:之后 pending 被删掉也不算取消
-  const cancelled = () => !settled && creator.pending?.id !== jobId;
+  const cancelled = () => ctl.signal.aborted || (!settled && creator.pending?.id !== jobId);
   creator.pending = { id: jobId, model, startedAt }; saveCreator();
   creatorBusy = true; renderChat();
   let status = opts.initStatus || t("create.stStart");
-  const showStatus = () => { const n = $("#thinking"); if (n) n.textContent = t("create.thinking", { st: status, s: Math.round((Date.now() - startedAt) / 1000) }); };
+  const showStatus = () => { if (cancelled()) return; const n = $("#thinking"); if (n) n.textContent = t("create.thinking", { st: status, s: Math.round((Date.now() - startedAt) / 1000) }); };
   const tick = setInterval(showStatus, 1000);
   showStatus();
   let searchN = 0;
   // 流式:边收边显示检索进度、回复正文和已整理的条目数
   const onStream = (ev: any /* Responses API 的流事件,原样 JSON(同 sse.ts) */, buf: string) => {
+    if (cancelled()) return;
     if (ev.type === "response.output_item.added" && ev.item.type === "web_search_call") status = t("create.stSearch", { n: ++searchN });
     else if (ev.type === "response.output_item.done" && ev.item.type === "web_search_call" && ev.item.action && ev.item.action.query) status = t("create.stSearched", { q: ev.item.action.query });
     else if (ev.type === "response.output_text.delta") {
@@ -176,7 +184,7 @@ async function runTurn(opts: {
       const b = $("#liveReply"); if (b) { b.hidden = true; b.replaceChildren(); }
       try {
         // 服务器已经收到过这一轮:续读同一个任务(断线、刷新后),不重新提交
-        const res = await api.creator(startedOnServer || !body ? { resume: true } : body, jobId);
+        const res = await api.creator(startedOnServer || !body ? { resume: true } : body, jobId, ctl.signal);
         startedOnServer = true;
         return await readResponseStream(res, onStream);
       } catch (e) {
@@ -184,7 +192,8 @@ async function runTurn(opts: {
         const err = e as Error & { status?: number; fatal?: boolean };
         if (!err.status && !err.fatal && attempt < maxTry - 1) {
           status = t("create.stReconnect"); showStatus();
-          await waitVisible();
+          await waitVisible(ctl.signal);
+          if (cancelled()) return null;
           await new Promise((r) => setTimeout(r, Math.min(2000 * (attempt + 1), 8000)));
           if (cancelled()) return null;
           continue;
@@ -214,6 +223,7 @@ async function runTurn(opts: {
     if (files.length && !attachments.length) { attachments = files; renderAttachments(); } // 失败时把附件放回去,方便重发
   } finally {
     clearInterval(tick);
+    if (activeTurn === ctl) activeTurn = null;
     if (!cancelled()) {
       creatorBusy = false; saveCreator();
       if (state.view === "create") { renderChat(); renderDraft(); }
@@ -266,6 +276,7 @@ export function initCreator(d: CreatorDeps): void {
   $("#dDiscard").onclick = (e: Event) => {
     const b = e.target as HTMLElement;
     if (!b.dataset.armed) { b.dataset.armed = "1"; flashBtn(b, t("confirm.again")); setTimeout(() => delete b.dataset.armed, 2000); return; }
+    cancelTurn();
     attachments = []; renderAttachments();
     creatorBusy = false;
     creator = { editId: null, draft: null, msgs: [] }; store.set("creator", null); deps.show("tpl");

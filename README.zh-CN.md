@@ -90,7 +90,7 @@ npm run deploy:selfhost                  # 只发布已提交的代码:页面和
 
 服务器上需要:
 - 用 Node 22+ 把 `dist-server/tsuji-server.mjs` 跑成常驻服务,环境变量见 [docs/server-api.md](docs/server-api.md)(上游地址、密钥文件、存服务器模板的 `DATA_DIR`)。
-- 反代:发布页面,前面挡一层登录,把 `<base>/api/*` **去掉前缀**后转给服务器(例如 `/translate/api/config` → `/config`),`/asr` 要放行 WebSocket 升级;并把登录用户放进 `USER_HEADER` 指定的请求头(默认 `Remote-User`),没有这个头的请求会得到 401。
+- 反代:发布页面,前面挡一层登录,把 `<base>/api/*` **去掉前缀**后转给服务器(例如 `/translate/api/config` → `/config`),`/asr` 要放行 WebSocket 升级;显式配置 `USER_HEADER=Remote-User`(示例服务已配置),反代必须认证每个请求并覆盖该身份头。源服务不可绕过反代直接访问,没有可信身份头的请求会得到 401。
 
 ### 用 ChatGPT(Codex)订阅(可选)
 

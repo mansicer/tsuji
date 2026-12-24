@@ -103,7 +103,7 @@ npm run deploy:selfhost                  # deploys committed code only: the page
 
 What your server needs:
 - Run `dist-server/tsuji-server.mjs` with Node 22+ as a service, with the environment variables from [docs/server-api.md](docs/server-api.md) (upstream URLs, key files, `DATA_DIR` for server-side templates).
-- A reverse proxy that serves the page, puts a login in front of it, and routes `<base>/api/*` to the server **with the prefix stripped** (for example `/translate/api/config` → `/config`), including WebSocket upgrades for `/asr`. It must pass the logged-in user in the header named by `USER_HEADER` (default `Remote-User`); requests without it get 401.
+- A reverse proxy that serves the page, puts a login in front of it, and routes `<base>/api/*` to the server **with the prefix stripped** (for example `/translate/api/config` → `/config`), including WebSocket upgrades for `/asr`. Explicitly set `USER_HEADER=Remote-User` (as in the example service), and have the proxy authenticate every request and overwrite that header with the logged-in user. Keep the origin inaccessible directly; requests without the trusted header get 401.
 
 ### Using a ChatGPT (Codex) subscription (optional)
 

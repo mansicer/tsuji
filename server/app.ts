@@ -24,7 +24,7 @@ export interface ServerOpts {
   /** key 文件优先,其次 textKey / realtimeKey(环境变量) */
   textApi: string; textKeyFile?: string; textKey?: string;
   realtimeApi: string; realtimeKeyFile?: string; realtimeKey?: string;
-  userHeader: string; defaultUser?: string;
+  userHeader?: string; defaultUser?: string;
   modelsFile?: string;
   accessPassword?: string; authSecret?: string;
   asrMode?: "relay" | "token";
@@ -49,7 +49,7 @@ export function optsFromEnv(env = process.env): ServerOpts {
     dataDir: env.VERCEL ? undefined : env.DATA_DIR || "./data", redis: redisFromEnv(env),
     textApi: env.TEXT_API || "https://api.openai.com/v1", textKeyFile: env.TEXT_API_KEY_FILE || undefined, textKey: env.TEXT_API_KEY || key,
     realtimeApi: env.REALTIME_API || "https://api.openai.com/v1", realtimeKeyFile: env.REALTIME_API_KEY_FILE || undefined, realtimeKey: env.REALTIME_API_KEY || key,
-    userHeader: env.USER_HEADER || "Remote-User", defaultUser: env.DEFAULT_USER || undefined,
+    userHeader: env.USER_HEADER?.trim() || undefined, defaultUser: env.DEFAULT_USER || undefined,
     modelsFile: env.MODELS_FILE || undefined,
     accessPassword: env.ACCESS_PASSWORD || undefined, authSecret: env.AUTH_SECRET || undefined,
     asrMode: env.ASR_MODE === "token" || env.ASR_MODE === "relay" ? env.ASR_MODE : env.VERCEL ? "token" : "relay",
@@ -99,13 +99,15 @@ function core(o: ServerOpts) {
     if (typeof m !== "string" || !(await models()).models[role].includes(m)) throw new HttpError(400, `model not allowed: ${String(m)}`);
     return m;
   }
-  /** 用户:USER_HEADER → 会话 cookie → DEFAULT_USER */
+  /** Password, explicitly configured trusted proxy, or local dev; never mix identities. */
   function userOf(req: IncomingMessage): string | null {
+    if (skey) return verifySession(skey, readCookie(req.headers.cookie, COOKIE));
+    if (o.defaultUser) return o.defaultUser;
+    if (!o.userHeader) return null;
     const h = req.headers[o.userHeader.toLowerCase()];
-    const u = (Array.isArray(h) ? h[0] : h)?.trim();
-    return u || (skey ? verifySession(skey, readCookie(req.headers.cookie, COOKIE)) : null) || o.defaultUser || null;
+    return typeof h === "string" ? h.trim() || null : null;
   }
-  const unauth = () => new HttpError(401, o.accessPassword ? "not logged in" : `server not configured: set ACCESS_PASSWORD, or put an auth proxy that sets the ${o.userHeader} header in front`, o.accessPassword ? { login: true } : { setup: true });
+  const unauth = () => new HttpError(401, o.accessPassword ? "not logged in" : "server not configured: set ACCESS_PASSWORD, or explicitly set USER_HEADER behind a trusted auth proxy", o.accessPassword ? { login: true } : { setup: true });
 
   // ---------- 上游 ----------
   async function post(base: string, key: string, path: string, body: unknown, extra: Record<string, string> = {}, signal?: AbortSignal): Promise<Response> {
@@ -135,8 +137,14 @@ function core(o: ServerOpts) {
     let pre: unknown;
     try { pre = (req as IncomingMessage & { body?: unknown }).body; } catch { throw new HttpError(400, "invalid JSON"); }
     if (pre !== undefined && pre !== null) {
-      if (typeof pre !== "string" && !Buffer.isBuffer(pre)) return pre;
-      if (pre.length > limit) throw new HttpError(413, "body too large");
+      if (typeof pre !== "string" && !Buffer.isBuffer(pre)) {
+        let json: string;
+        try { json = JSON.stringify(pre); } catch { throw new HttpError(400, "invalid JSON"); }
+        if (typeof json !== "string") throw new HttpError(400, "invalid JSON");
+        if (Buffer.byteLength(json) > limit) throw new HttpError(413, "body too large");
+        return pre;
+      }
+      if ((typeof pre === "string" ? Buffer.byteLength(pre) : pre.length) > limit) throw new HttpError(413, "body too large");
       try { return pre.length ? JSON.parse(pre.toString("utf8")) : {}; } catch { throw new HttpError(400, "invalid JSON"); }
     }
     if (req.readableEnded) return {};
@@ -339,8 +347,19 @@ export function createApp(o: ServerOpts): Server {
     })().catch((e) => { console.error("asr upgrade:", (e as Error).message); reject(sock, 500, "Internal Server Error"); });
   });
   function relay(client: WebSocket, model: string, key: string) {
-    const up = new WebSocket(wsBase(o.realtimeApi) + "/realtime?intent=transcription", { headers: key ? { Authorization: "Bearer " + key } : {} });
+    const maxQueued = 16 * MB, maxFrames = 1024;
+    const up = new WebSocket(wsBase(o.realtimeApi) + "/realtime?intent=transcription", {
+      headers: key ? { Authorization: "Bearer " + key } : {}, handshakeTimeout: 10_000, maxPayload: 16 * MB,
+    });
     const buf: [RawData, boolean][] = [];
+    let queued = 0;
+    const size = (data: RawData | string) => typeof data === "string" ? Buffer.byteLength(data) : Array.isArray(data) ? data.reduce((n, x) => n + x.byteLength, 0) : data.byteLength;
+    const clear = () => { buf.length = 0; queued = 0; };
+    const overloaded = () => {
+      clear();
+      if (client.readyState === WebSocket.OPEN) client.close(1013, "relay busy");
+      up.terminate();
+    };
     const closeCode = (c: number) => (c >= 1000 && c <= 4999 && c !== 1004 && c !== 1005 && c !== 1006 && c !== 1015 ? c : 1011);
     const force = (data: RawData, bin: boolean): [RawData | string, boolean] => {
       // 二进制帧是 PCM16 音频(asrBinary):客户端省掉逐帧 base64 和 JSON,这里包成 append 再给上游
@@ -355,13 +374,32 @@ export function createApp(o: ServerOpts): Server {
       } catch { /* 不是 JSON 就原样转 */ }
       return [data, bin];
     };
-    client.on("message", (data, bin) => { if (up.readyState === WebSocket.OPEN) up.send(...sendArgs(force(data, bin))); else buf.push([data, bin]); });
-    up.on("open", () => { for (const [d, b] of buf.splice(0)) up.send(...sendArgs(force(d, b))); });
-    up.on("message", (data, bin) => { if (client.readyState === WebSocket.OPEN) client.send(data, { binary: bin }); });
+    const sendUp = (d: RawData, b: boolean) => {
+      const frame = force(d, b);
+      if (up.bufferedAmount + size(frame[0]) > maxQueued) { overloaded(); return false; }
+      up.send(...sendArgs(frame)); return true;
+    };
+    client.on("message", (data, bin) => {
+      if (client.readyState !== WebSocket.OPEN) return;
+      if (up.readyState === WebSocket.OPEN) sendUp(data, bin);
+      else if (up.readyState === WebSocket.CONNECTING) {
+        if (buf.length >= maxFrames || queued + size(data) > maxQueued) return overloaded();
+        queued += size(data); buf.push([data, bin]);
+      }
+    });
+    up.on("open", () => {
+      for (const [d, b] of buf) { if (!sendUp(d, b)) break; }
+      clear();
+    });
+    up.on("message", (data, bin) => {
+      if (client.readyState !== WebSocket.OPEN) return;
+      if (client.bufferedAmount + size(data) > maxQueued) return overloaded();
+      client.send(data, { binary: bin });
+    });
     up.on("close", (c, r) => { if (client.readyState <= WebSocket.OPEN) client.close(closeCode(c), r.toString().slice(0, 120)); });
     up.on("unexpected-response", (_req, r) => { if (client.readyState <= WebSocket.OPEN) client.close(r.statusCode === 401 || r.statusCode === 403 ? 4001 : 1011, `upstream ${r.statusCode}`); up.terminate(); });
     up.on("error", (e) => { if (client.readyState <= WebSocket.OPEN) client.close(1011, e.message.slice(0, 120)); });
-    client.on("close", () => { if (up.readyState === WebSocket.CONNECTING) up.terminate(); else if (up.readyState === WebSocket.OPEN) up.close(); });
+    client.on("close", () => { clear(); if (up.readyState === WebSocket.CONNECTING) up.terminate(); else if (up.readyState === WebSocket.OPEN) up.close(); });
     client.on("error", () => up.terminate());
   }
   const sendArgs = ([d, bin]: [RawData | string, boolean]): [RawData | string, { binary: boolean }] => [d, { binary: bin }];

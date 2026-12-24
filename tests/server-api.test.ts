@@ -164,6 +164,14 @@ describe("tplCache", () => {
     c.put("u", "1", { name: "a" }); // 重复放同一个哈希不重复计数
     expect(c.size().entries).toBe(3);
   });
+  it("缓存只保留计入哈希的模板字段", () => {
+    const c = tplCache(20, 100);
+    const original = { name: "a", extra: "x".repeat(1000) };
+    c.put("u", tplHash(original), original);
+    expect(c.get("u", tplHash(original))).toEqual({ name: "a" });
+    expect(c.get("u", tplHash(original))).not.toHaveProperty("extra");
+    expect(c.size().chars).toBe(tplCanon(original).length);
+  });
   it("服务器哈希和浏览器 crypto.subtle 算的一致", async () => {
     const t = { name: "Show", source: "ja", target: "zh-Hans", glossary: "a | | b", description: "含 emoji 😀 和引号 \"" };
     const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tplCanon(t))));
@@ -268,6 +276,24 @@ describe("/asr", () => {
     const closed = new Promise((r) => ws.on("close", r));
     for (const c of wssUp.clients) c.close(1000, "bye");
     await closed;
+  });
+  it("等待上游时限制积压帧数并关闭中转", async () => {
+    const waiting = createServer();
+    const sockets = new Set<import("node:stream").Duplex>();
+    waiting.on("upgrade", (_req, socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+    await new Promise<void>((r) => waiting.listen(0, "127.0.0.1", r));
+    const origin = `http://127.0.0.1:${(waiting.address() as AddressInfo).port}`;
+    const relay = createApp({ textApi: origin, realtimeApi: origin, userHeader: "Remote-User" });
+    await new Promise<void>((r) => relay.listen(0, "127.0.0.1", r));
+    const ws = new WebSocket(`ws://127.0.0.1:${(relay.address() as AddressInfo).port}/asr?model=gpt-transcribe`, { headers: as("alice") });
+    try {
+      await new Promise<void>((r, e) => { ws.once("open", r); ws.once("error", e); });
+      const closed = new Promise<number>((r) => ws.once("close", r));
+      for (let i = 0; i < 1025; i++) ws.send("x");
+      expect(await closed).toBe(1013);
+    } finally {
+      ws.terminate(); relay.close(); for (const s of sockets) s.destroy(); waiting.close();
+    }
   });
   it("模型不对或没登录时拒绝握手", async () => {
     const fail = (ws: WebSocket) => new Promise<number>((r) => ws.on("unexpected-response", (_q, res) => r(res.statusCode!)));

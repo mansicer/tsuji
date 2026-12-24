@@ -20,6 +20,7 @@ export interface SessionDeps {
   /** 设置面板:按当前会话重新填控件并生效 */
   loadSettings: () => void;
   stop: () => void;
+  startingMic?: () => boolean;
   /** 文件会话的处理任务;切会话时在跑就先暂停 */
   fileJob: { active: boolean };
   filePause: () => void;
@@ -67,7 +68,7 @@ export function newSession(tplId: string): Session {
 export function useSession(id: string | null): void {
   const ss = state.sessions.find((x) => x.id === id) || null;
   const changed = ss !== state.curSess;
-  if (changed && state.running) d.stop();
+  if (changed && (state.running || d.startingMic?.())) d.stop();
   if (changed && d.fileJob.active) d.filePause();
   if (changed) d.flushLines();
   state.curSess = ss; store.set("curSession", ss ? ss.id : null);

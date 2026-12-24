@@ -99,7 +99,7 @@ describe("密码登录", () => {
     expect(await r.json()).toEqual({ user: "default" });
     expect(r.headers.get("set-cookie")).toContain("; Secure");
   });
-  it("过期或被改过的 cookie 不认,用户头优先于 cookie", async () => {
+  it("过期或被改过的 cookie 不认,密码模式不信任用户头", async () => {
     const key = sessionKey("hunter2", "s3cret");
     const expired = signSession(key, "old", Date.now() - 31 * 86400_000);
     expect((await cfg({ cookie: `${COOKIE}=${expired}` })).status).toBe(401);
@@ -108,7 +108,8 @@ describe("密码登录", () => {
     expect((await cfg({ cookie: `${COOKIE}=${tampered}` })).status).toBe(401);
     expect((await cfg({ cookie: `${COOKIE}=${signSession("other-key", "kana")}` })).status).toBe(401);
     expect((await (await cfg({ cookie: `${COOKIE}=${good}` })).json()).user).toBe("kana");
-    expect((await (await cfg({ cookie: `${COOKIE}=${good}`, "Remote-User": "alice" })).json()).user).toBe("alice");
+    expect((await (await cfg({ cookie: `${COOKIE}=${good}`, "Remote-User": "alice" })).json()).user).toBe("kana");
+    expect((await cfg({ "Remote-User": "alice" })).status).toBe(401);
   });
   it("没设 ACCESS_PASSWORD 时 /login 404,401 不带 login", async () => {
     const u = await start({});
@@ -118,6 +119,15 @@ describe("密码登录", () => {
 });
 
 describe("环境变量", () => {
+  it("用户头必须显式配置，默认用户和密码模式不会被头覆盖", async () => {
+    const h = { "Remote-User": "alice" };
+    const unconfigured = await start(optsFromEnv({}));
+    expect((await fetch(unconfigured + "/config", { headers: h })).status).toBe(401);
+    const proxy = await start({ userHeader: optsFromEnv({ USER_HEADER: "Remote-User" }).userHeader });
+    expect((await (await fetch(proxy + "/config", { headers: h })).json()).user).toBe("alice");
+    const dev = await start({ defaultUser: "dev" });
+    expect((await (await fetch(dev + "/config", { headers: h })).json()).user).toBe("dev");
+  });
   it("OPENAI_API_KEY 兜底,TEXT_/REALTIME_API_KEY 覆盖,Vercel 上默认 token 模式且不用文件存储", () => {
     const a = optsFromEnv({ OPENAI_API_KEY: "sk-o", REALTIME_API_KEY: "sk-r" });
     expect(a).toMatchObject({ textKey: "sk-o", realtimeKey: "sk-r", asrMode: "relay", dataDir: "./data", creatorResume: false, redis: undefined });
@@ -214,6 +224,18 @@ describe("/creator 没有中转", () => {
 });
 
 describe("Vercel 函数", () => {
+  it("平台预解析的 JSON 对象和字符串同样按字节限制大小", async () => {
+    const h = createHandler(base({ defaultUser: "dev" }));
+    const body = { model: "gpt-6-luna", tpl: { name: "界".repeat(800000) } };
+    for (const parsed of [body, JSON.stringify(body), Buffer.from(JSON.stringify(body))]) {
+      const s = createServer((req, res) => { req.resume(); req.on("end", () => { (req as any).body = parsed; void h(req, res); }); });
+      servers.push(s);
+      await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+      const r = await jpost(`http://127.0.0.1:${(s.address() as AddressInfo).port}/translate`, {});
+      expect(r.status).toBe(413);
+    }
+    expect(seen).toHaveLength(0);
+  });
   it("createHandler 接受平台已解析好的 req.body(对象、字符串或 Buffer)", async () => {
     const h = createHandler(base({ defaultUser: "dev", textKey: "k" }));
     reply = (_s, res) => json(res, { choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, src: "a", tgt: "b" }], memory: { add: [], drop: [] } }) } }] });

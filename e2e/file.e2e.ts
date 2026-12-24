@@ -85,3 +85,33 @@ test("switching file sessions invalidates a late PCM extraction", async ({ page 
   })).toBe(3000);
   expect(await page.evaluate(() => window.__wss.length)).toBe(1);
 });
+
+test("file translation waits for the outgoing audio queue to drain", async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => window.__t.setPickFor({ tplId: "general" }));
+  await page.setInputFiles("#mediaFile", { name: "clip.wav", mimeType: "audio/wav", buffer: wav(15) });
+  await page.waitForFunction(() => localStorage.getItem("jls.curSession") !== "sA");
+  await page.click("#go");
+  await page.waitForFunction(() => window.__ws?.sent.some((m: string) => m.includes("input_audio_buffer.append")), undefined, { timeout: 45_000 });
+  const count = await page.evaluate(() => {
+    window.__ws.bufferedAmount = 1024 * 1024;
+    return window.__ws.sent.filter((m: string) => m.includes("input_audio_buffer.append")).length;
+  });
+  await page.waitForTimeout(1200);
+  expect(await page.evaluate(() => window.__ws.sent.filter((m: string) => m.includes("input_audio_buffer.append")).length)).toBe(count);
+  const resumed = await page.evaluate(async () => {
+    window.__ws.bufferedAmount = 0;
+    const before = window.__ws.sent.length;
+    // First resumed tick can send at most four audio frames, not an entire stalled backlog.
+    const oldSend = window.__ws.send;
+    return await new Promise<number>((resolve) => {
+      window.__ws.send = function(m: string) {
+        oldSend.call(this, m);
+        window.__ws.send = oldSend;
+        setTimeout(() => resolve(this.sent.length - before), 0);
+      };
+    });
+  });
+  expect(resumed).toBeGreaterThan(0);
+  expect(resumed).toBeLessThanOrEqual(4);
+});
