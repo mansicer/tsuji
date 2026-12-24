@@ -134,8 +134,8 @@ export interface CreatorReq {
   draft: unknown;
 }
 /** jobId:服务器按它保存任务,断线后用 resume 接着读同一个任务;服务器不支持续读(caps.creatorResume = false)时不带任务号 */
-export function creator(body: CreatorReq | { resume: true }, jobId: string): Promise<Response> {
-  return call("/creator", { method: "POST", headers: caps.creatorResume ? { "X-Relay-Job": jobId } : {}, body: JSON.stringify(body) });
+export function creator(body: CreatorReq | { resume: true }, jobId: string, signal?: AbortSignal): Promise<Response> {
+  return call("/creator", { method: "POST", headers: caps.creatorResume ? { "X-Relay-Job": jobId } : {}, body: JSON.stringify(body), signal });
 }
 
 // ---------- 识别(WebSocket) ----------
