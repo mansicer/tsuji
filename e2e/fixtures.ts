@@ -41,7 +41,7 @@ export const useConfig = (page: Page, extra: Record<string, unknown>) => page.ad
 function fakes() {
   window.__wss = []; window.__reqs = []; window.__done = 0; window.__delay = 1500; window.__api = []; window.__tokens = []; window.__tplSent = []; window.__tplCache = {};
   class FakeWS {
-    readyState = 0; sent: string[] = []; onopen: any; onmessage: any; onclose: any; url: string; protocols: string[];
+    readyState = 0; bufferedAmount = 0; sent: string[] = []; onopen: any; onmessage: any; onclose: any; url: string; protocols: string[];
     constructor(url: string, protocols?: string | string[]) { this.url = url; this.protocols = protocols == null ? [] : ([] as string[]).concat(protocols); window.__ws = this; window.__wss.push(this); setTimeout(() => { this.readyState = 1; this.onopen && this.onopen(); }, 50); }
     send(m: string) { this.sent.push(m); }
     close() { this.readyState = 3; }

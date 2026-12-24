@@ -986,8 +986,11 @@ function filePump(ws2: WebSocket, ss: Session): void {
   const J = fileJob, CHUNK_MS = 100, N = 2400;
   const tick = () => {
     if (!J.active || J.ws !== ws2 || ws2.readyState !== 1) return;
-    const target = Math.min(J.total, J.from + (performance.now() - J.t0) * FILE_SPEED);
-    while (J.pos < target) {
+    // Never catch up by flooding the socket after a stalled/backgrounded tick.
+    // Keep file audio in order and resume from the same cursor when the send queue drains.
+    const target = Math.min(J.total, J.from + (performance.now() - J.t0) * FILE_SPEED, J.pos + CHUNK_MS * FILE_SPEED);
+    const maxBuffered = 128 * 1024;
+    while (J.pos < target && ws2.bufferedAmount < maxBuffered) {
       const i = Math.round(J.pos * 24), chunk = J.pcm!.subarray(i, Math.min(i + N, J.pcm!.length));
       if (!chunk.length) { J.pos = J.total; break; }
       ws2.send(JSON.stringify({ type: "input_audio_buffer.append", audio: toBase64(chunk) }));
