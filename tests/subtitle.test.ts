@@ -39,3 +39,20 @@ describe("subtitleFile without endMs", () => {
     expect(subtitleFile("srt", [{ ms: 1000, src: "a" }], false)).toBe("1\n00:00:01,000 --> 00:00:01,800\na\n");
   });
 });
+
+
+describe("subtitle cue payload", () => {
+  it.each(["srt", "vtt"] as const)("keeps paragraph breaks from terminating a %s cue", (kind) => {
+    const lines = [
+      { ms: 0, endMs: 2000, tgt: "第一句。\r\n\r\n第二句。\n \t\n第三句。\r第四句。", src: "\n元の文。\n\n原文の続き。\n" },
+      { ms: 2500, endMs: 2600, src: "次の文。\n\n続き。" },
+    ];
+    const sep = kind === "srt" ? "," : ".", header = kind === "vtt" ? "WEBVTT\n\n" : "";
+    expect(subtitleFile(kind, lines, true, l => l.tgt ? "灯：" : "")).toBe(
+      header + `1\n00:00:00${sep}000 --> 00:00:02${sep}000\n灯：第一句。\n第二句。\n第三句。\n第四句。\n元の文。\n原文の続き。\n\n2\n00:00:02${sep}500 --> 00:00:03${sep}300\n次の文。\n続き。\n`
+    );
+    expect(subtitleFile(kind, [lines[0]], false)).toBe(
+      header + `1\n00:00:00${sep}000 --> 00:00:02${sep}000\n第一句。\n第二句。\n第三句。\n第四句。\n`
+    );
+  });
+});
