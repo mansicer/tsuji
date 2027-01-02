@@ -1,5 +1,5 @@
 // 模板创建页:草稿编辑、和 GPT 对话(假的服务器 /creator,转回 Responses 流)、附件、刷新恢复、保存 / 保存并开始 / 从设置编辑 / 放弃
-import { test, expect, openApp, reload, srvTemplates, useConfig } from "./fixtures";
+import { test, expect, openApp, reload, srvTemplates, useConfig, openSession } from "./fixtures";
 
 function fakeResponses() {
   const real = window.fetch;
@@ -414,3 +414,69 @@ test("an old server cannot queue an overlapping template mutation", async ({ pag
   await expect.poll(() => srvTemplates(page)).toEqual([]);
   expect(await localMoves(page)).toEqual([{ ...moveFixture, description: "Newer local edit", updatedAt: expect.any(Number) }]);
 });
+
+// 已识别好的合成质心作为会话 fixture：不用真实音频、模型或上游服务，走两种实际「保存声纹」按钮。
+for (const file of [false, true]) {
+  test(`a blocked ${file ? "file" : "live"} voice save does not report success and can be retried`, async ({ page }) => {
+    await useConfig(page, { templateUserGuard: false });
+    await openMove(page, true);
+    await page.evaluate(async ({ id, file }) => {
+      const sessions = JSON.parse(localStorage.getItem("jls.sessions") || "[]");
+      const ss = sessions.find((s: any) => s.id === "sA");
+      Object.assign(ss, { tplId: id, settings: { ...ss.settings, spkOn: "1" } });
+      if (file) Object.assign(ss, { kind: "file", done: false, file: { name: "fixture.wav", size: 1, type: "audio/wav", duration: 7000 } });
+      localStorage.setItem("jls.sessions", JSON.stringify(sessions));
+      localStorage.setItem("jls.spkConsent", "1");
+      const templates = JSON.parse(sessionStorage.getItem("srv.templates") || "{}");
+      delete templates[id].voices;
+      sessionStorage.setItem("srv.templates", JSON.stringify(templates));
+      const cent = new Float32Array(192); cent[0] = 1;
+      const emb = new Float32Array(3 * 192); [0, 1, 2].forEach((i) => emb.set(cent, i * 192));
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const rq = indexedDB.open("jls", 1);
+        rq.onupgradeneeded = () => rq.result.createObjectStore("files");
+        rq.onsuccess = () => resolve(rq.result); rq.onerror = () => reject(rq.error);
+      });
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction("files", "readwrite");
+        const st = tx.objectStore("files");
+        if (file) st.put({ n: 3, segs: new Float32Array([0, 2, 2.5, 4.5, 5, 7]), emb, cents: cent, names: ["RetrySpeaker"], llm: null }, "spk:sA");
+        else st.put({ next: 1, groups: [{ id: 0, name: "RetrySpeaker", src: "manual", cent: btoa(String.fromCharCode(...new Uint8Array(cent.buffer))), dur: 6, n: 3 }] }, "lspk:sA");
+        tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    }, { id: moveFixture.id, file });
+    await page.reload(); await page.waitForFunction(() => window.__t);
+    if (!(await page.locator("#viewTpl").isVisible())) await page.click("#toTpl");
+    const card = page.locator("#viewTpl .card", { hasText: moveFixture.name });
+    await expect(card).toHaveCount(1);
+    await delayMove(page);
+    await card.locator("button.i-edit").click();
+    await page.click("#tabDraft");
+    await page.fill("#dDesc", "Pending edit");
+    await page.click("#dSave");
+    await waitMove(page);
+    await expect(page.locator("#viewTpl")).toBeVisible();
+    await openSession(page, "A");
+    if (file) {
+      await page.click("#spkOpen");
+      await expect(page.locator("#spkList .spkItem input")).toHaveValue("RetrySpeaker");
+    } else {
+      await expect(page.locator("#lspkSave")).toBeVisible();
+      await page.click("#lspkSave");
+    }
+    const button = page.locator(file ? "#spkSaveVoices" : "#lspkSaveDo");
+    const msg = page.locator(file ? "#spkMsg" : "#lspkInfo");
+    await button.click();
+    await expect(page.locator("#partial")).toContainText("Wait for the current template request");
+    await expect(msg).not.toContainText("Saved to the template");
+    await expect(button).toBeVisible();
+    expect((await srvTemplates(page))[0].voices).toBeUndefined();
+    await finishMove(page);
+    await expect.poll(async () => (await srvTemplates(page))[0].description).toBe("Pending edit");
+    await button.click();
+    await expect(msg).toContainText("Saved to the template: RetrySpeaker");
+    await expect.poll(async () => Object.keys((await srvTemplates(page))[0].voices || {})).toEqual(["RetrySpeaker"]);
+    if (!file) await expect(page.locator("#lspkSaveBox")).toBeHidden();
+  });
+}

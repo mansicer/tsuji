@@ -53,7 +53,7 @@ const saveLines = vi.fn();
 async function fresh(): Promise<Live> {
   vi.resetModules();
   L = await import("../src/spk/live");
-  L.initLiveSpk({ saveLines, getTemplate: () => undefined, putTemplate: () => {}, isFileSess: () => false });
+  L.initLiveSpk({ saveLines, getTemplate: () => undefined, putTemplate: () => true, isFileSess: () => false });
   return L;
 }
 const sess = (id: string) => ({ id, name: id, tplId: "general", source: "en", target: "zh", settings: {}, createdAt: 0, updatedAt: 0, count: 0 });
