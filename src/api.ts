@@ -22,12 +22,14 @@ export interface ServerConfig {
   asrBinary?: boolean;
   /** 服务器缓存翻译模板,/translate 可以只带 tplHash(旧服务器没有,一直发全文) */
   tplHash?: boolean;
+  /** 模板写入/删除可以携带提交时的账户，服务器核对当前已认证身份。 */
+  templateUserGuard?: boolean;
 }
 /** 服务器的能力:取到 /config 后更新并存本机,刷新后在 /config 回来之前也按上次的来 */
-export interface Caps { asrMode: "relay" | "token"; serverTemplates: boolean; login: boolean; creatorResume: boolean; asrBinary: boolean; tplHash: boolean }
-export const caps: Caps = { asrMode: "relay", serverTemplates: true, login: false, creatorResume: true, asrBinary: false, tplHash: false, ...(store.json("srvCaps", {}) as Partial<Caps>) };
+export interface Caps { asrMode: "relay" | "token"; serverTemplates: boolean; login: boolean; creatorResume: boolean; asrBinary: boolean; tplHash: boolean; templateUserGuard: boolean }
+export const caps: Caps = { asrMode: "relay", serverTemplates: true, login: false, creatorResume: true, asrBinary: false, tplHash: false, templateUserGuard: false, ...(store.json("srvCaps", {}) as Partial<Caps>) };
 function setCaps(c: ServerConfig): void {
-  Object.assign(caps, { asrMode: c.asrMode === "token" ? "token" : "relay", serverTemplates: c.serverTemplates !== false, login: !!c.login, creatorResume: c.creatorResume !== false, asrBinary: !!c.asrBinary, tplHash: !!c.tplHash });
+  Object.assign(caps, { asrMode: c.asrMode === "token" ? "token" : "relay", serverTemplates: c.serverTemplates !== false, login: !!c.login, creatorResume: c.creatorResume !== false, asrBinary: !!c.asrBinary, tplHash: !!c.tplHash, templateUserGuard: !!c.templateUserGuard });
   store.set("srvCaps", JSON.stringify(caps));
 }
 /** 服务器返回的错误:status 是 HTTP 状态(401 = 没登录);login = 这个部署可以用密码登录(该弹登录框) */
@@ -68,10 +70,13 @@ export async function logout(): Promise<void> { await call("/logout", { method: 
 
 // ---------- 模板(存在服务器上的,按用户) ----------
 export async function listTemplates(): Promise<Template[]> { return (await json<{ templates: Template[] }>("/templates")).templates || []; }
-export async function putTemplate(tp: Template): Promise<Template> { return (await json<{ template: Template }>("/templates/" + encodeURIComponent(tp.id), { method: "PUT", body: JSON.stringify(tp) })).template; }
+function expectedUserHeader(user?: string): Record<string, string> {
+  return user === undefined ? {} : { "X-Tsuji-Expected-User": encodeURIComponent(JSON.stringify(user)) };
+}
+export async function putTemplate(tp: Template, user?: string): Promise<Template> { return (await json<{ template: Template }>("/templates/" + encodeURIComponent(tp.id) + (user === undefined ? "" : "/checked"), { method: "PUT", headers: expectedUserHeader(user), body: JSON.stringify(tp) })).template; }
 /** 恢复示例模板(补上缺的),返回补完后的列表 */
 export async function restoreExamples(): Promise<Template[]> { return (await json<{ templates: Template[] }>("/templates/examples", { method: "POST" })).templates || []; }
-export async function deleteTemplate(id: string): Promise<void> { await call("/templates/" + encodeURIComponent(id), { method: "DELETE" }); }
+export async function deleteTemplate(id: string, user?: string): Promise<void> { await call("/templates/" + encodeURIComponent(id) + (user === undefined ? "" : "/checked"), { method: "DELETE", headers: expectedUserHeader(user) }); }
 
 // ---------- 翻译 ----------
 export type TplText = Pick<Template, "name" | "source" | "target" | "description" | "style" | "asrPrompt" | "glossary">;

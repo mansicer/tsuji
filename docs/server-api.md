@@ -46,6 +46,8 @@ Defaults: asr `gpt-live-transcribe`, mt `gpt-6-luna`, ct `gpt-6.1-sol`, mtEffort
 - `PUT /templates/:id` (body: Template) → `{ template }`. The server sets `scope: "server"` and `updatedAt` (ms) if missing; last write wins.
 - `DELETE /templates/:id` → `{ ok: true }`
 
+When `/config` advertises `templateUserGuard: true`, clients use `PUT/DELETE /templates/:id/checked` with `X-Tsuji-Expected-User: encodeURIComponent(JSON.stringify(user))`. The server rejects a missing or mismatched header (409) before mutating data; the header never authenticates or selects an account. The separate checked route fails closed if a request reaches an older server, which does not implement it. This makes a deferred same-template operation safe if another tab switches the shared login cookie. Clients do not queue overlapping destructive template operations on old servers without this capability.
+
 `Template` is the type in `src/state.ts` plus `scope?: "server" | "local"` (missing = local). Voice libraries (`voices`) are stored with the template. Storage: `DATA_DIR/users/<first 16 hex of sha256(user)>/templates.json`, written atomically. Builtin templates are not stored on the server.
 
 Example templates (`src/shared/examples.ts`): the first `GET /templates` for a user adds them to that user's templates and records that it did (file store: `seeded` in `templates.json`; Redis: key `tsuji:seeded:<user hash>`). From then on they are ordinary templates and deleted ones are not added again. `POST /templates/examples` adds back the missing ones and returns `{ templates }`. On deployments without server templates the page adds them to the device instead.

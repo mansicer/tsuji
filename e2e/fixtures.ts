@@ -65,7 +65,7 @@ function fakes() {
     }
     if (path === "/logout") { sessionStorage.removeItem("srv.user"); return ok({ ok: true }); }
     if (password && !sessionStorage.getItem("srv.user")) return err(401, { error: "login required", login: true });
-    if (path === "/config") return ok({ user: sessionStorage.getItem("srv.user") || "test", models: { asr: ["gpt-transcribe", "gpt-live-transcribe"], mt: ["gpt-6.1-sol", "gpt-6-luna"], ct: ["gpt-6.1-sol", "gpt-6-luna"] }, defaults: { asr: "gpt-live-transcribe", mt: "gpt-6-luna", ct: "gpt-6.1-sol", mtEffort: "medium" }, tplHash: true, ...(password ? { login: true } : {}), ...extra });
+    if (path === "/config") return ok({ user: sessionStorage.getItem("srv.user") || "test", models: { asr: ["gpt-transcribe", "gpt-live-transcribe"], mt: ["gpt-6.1-sol", "gpt-6-luna"], ct: ["gpt-6.1-sol", "gpt-6-luna"] }, defaults: { asr: "gpt-live-transcribe", mt: "gpt-6-luna", ct: "gpt-6.1-sol", mtEffort: "medium" }, tplHash: true, templateUserGuard: true, ...(password ? { login: true } : {}), ...extra });
     if (path === "/asr/token") {
       window.__tokens.push(JSON.parse(String(opt!.body)));
       return ok({ value: "ek_test" + window.__tokens.length, expires_at: Math.floor(Date.now() / 1000) + 600, url: "wss://api.openai.com/v1/realtime?intent=transcription" });
@@ -76,9 +76,11 @@ function fakes() {
       sessionStorage.setItem("srv.templates", JSON.stringify(all));
       return ok({ templates: Object.values(all) });
     }
-    const m = path.match(/^\/templates\/(.+)$/);
+    const m = path.match(/^\/templates\/([^/]+)(\/checked)?$/);
     if (m) {
       const id = decodeURIComponent(m[1]), all = store();
+      const expected = new Headers(opt?.headers).get("X-Tsuji-Expected-User");
+      if (m[2] && expected !== encodeURIComponent(JSON.stringify(sessionStorage.getItem("srv.user") || "test"))) return err(409, { error: "template account changed" });
       if (method === "PUT") all[id] = { ...JSON.parse(String(opt!.body)), scope: "server" }; else if (method === "DELETE") delete all[id];
       sessionStorage.setItem("srv.templates", JSON.stringify(all));
       return ok(method === "PUT" ? { template: all[id] } : { ok: true });

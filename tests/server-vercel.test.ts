@@ -145,6 +145,30 @@ describe("环境变量", () => {
 });
 
 describe("模板存储", () => {
+  it("checked template mutations require the same authenticated user even if the login cookie changes", async () => {
+    const u = await start({ accessPassword: "fixture-password", authSecret: "fixture-secret", dataDir: join(dir, "checked") });
+    const login = async (name: string) => (await jpost(u + "/login", { password: "fixture-password", name })).headers.get("set-cookie")!.split(";")[0];
+    const alice = await login("Alice/愛"), bob = await login("Bob");
+    const account = (name: string) => ({ "X-Tsuji-Expected-User": encodeURIComponent(JSON.stringify(name)) });
+    const write = (cookie: string, expected: Record<string, string>, name: string) =>
+      fetch(u + "/templates/shared/checked", { method: "PUT", headers: { cookie, ...expected }, body: JSON.stringify({ name }) });
+    const del = (cookie: string, expected: Record<string, string>) =>
+      fetch(u + "/templates/shared/checked", { method: "DELETE", headers: { cookie, ...expected } });
+    const get = async (cookie: string) =>
+      (await (await fetch(u + "/templates", { headers: { cookie } })).json()).templates.find((t: any) => t.id === "shared");
+    expect((await (await fetch(u + "/config", { headers: { cookie: alice } })).json()).templateUserGuard).toBe(true);
+    expect((await write(alice, account("Alice/愛"), "Alice template")).status).toBe(200);
+    expect((await write(bob, account("Bob"), "Bob template")).status).toBe(200);
+    expect((await write(bob, account("Alice/愛"), "wrong account")).status).toBe(409);
+    expect((await del(bob, account("Alice/愛"))).status).toBe(409);
+    expect((await del(bob, {})).status).toBe(409);
+    expect((await del("", account("Alice/愛"))).status).toBe(401);
+    expect((await get(alice)).name).toBe("Alice template");
+    expect((await get(bob)).name).toBe("Bob template");
+    expect((await del(alice, account("Alice/愛"))).status).toBe(200);
+    expect(await get(alice)).toBeUndefined();
+    expect((await get(bob)).name).toBe("Bob template");
+  });
   it("Redis:每个用户一个 hash,增改删,按用户隔离", async () => {
     const u = await start({ redis: { url: upBase + "/redis", token: "rt" }, dataDir: join(dir, "unused") });
     const h = (user: string) => ({ "Remote-User": user });

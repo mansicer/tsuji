@@ -1,5 +1,5 @@
 // 模板创建页:草稿编辑、和 GPT 对话(假的服务器 /creator,转回 Responses 流)、附件、刷新恢复、保存 / 保存并开始 / 从设置编辑 / 放弃
-import { test, expect, openApp, reload, srvTemplates } from "./fixtures";
+import { test, expect, openApp, reload, srvTemplates, useConfig } from "./fixtures";
 
 function fakeResponses() {
   const real = window.fetch;
@@ -176,7 +176,7 @@ for (const malformed of [false, true]) {
     await openMove(page, false);
     await page.evaluate((malformed) => {
       const real = window.fetch;
-      window.fetch = async (url, opt) => String(url).endsWith("/templates/move-test") && opt?.method === "PUT"
+      window.fetch = async (url, opt) => /\/templates\/move-test(?:\/checked)?$/.test(String(url)) && opt?.method === "PUT"
         ? malformed ? new Response("{}", { status: 200 }) : new Response(JSON.stringify({ error: "upload rejected" }), { status: 503 })
         : real(url, opt);
     }, malformed);
@@ -206,7 +206,7 @@ test("a full local template store prevents deleting the remote original", async 
   await page.uncheck("#dServer");
   await page.click("#dSave");
   await expect(page.locator("#partial")).toContainText("storage is full");
-  expect(await page.evaluate(() => window.__api.filter((x) => x === "DELETE /templates/move-test"))).toEqual([]);
+  expect(await page.evaluate(() => window.__api.filter((x) => x.startsWith("DELETE /templates/move-test")))).toEqual([]);
   expect(await srvTemplates(page)).toEqual([{ ...moveFixture, scope: "server" }]);
   await reload(page);
   if (!(await page.locator("#viewTpl").isVisible())) await page.click("#toTpl");
@@ -218,7 +218,7 @@ async function delayMove(page: import("@playwright/test").Page) {
   await page.evaluate(() => {
     const real = window.fetch;
     window.fetch = async (url, opt) => {
-      if (String(url).endsWith("/templates/move-test") && opt?.method === "PUT" && !(window as any).__finishMove) {
+      if (/\/templates\/move-test(?:\/checked)?$/.test(String(url)) && opt?.method === "PUT" && !(window as any).__finishMove) {
         await new Promise<void>((resolve) => { (window as any).__finishMove = resolve; });
       }
       return real(url, opt);
@@ -278,9 +278,9 @@ for (const action of ["edit", "delete"] as const) {
       await card.locator("button.i-trash").click();
       await expect(card).toHaveCount(0);
     }
-    expect(await page.evaluate(() => window.__api.filter((x) => x === "DELETE /templates/move-test"))).toEqual([]);
+    expect(await page.evaluate(() => window.__api.filter((x) => x.startsWith("DELETE /templates/move-test")))).toEqual([]);
     await finishMove(page);
-    await expect.poll(() => page.evaluate(() => window.__api.filter((x) => x.endsWith("/templates/move-test")))).toEqual(["PUT /templates/move-test", "DELETE /templates/move-test"]);
+    await expect.poll(() => page.evaluate(() => window.__api.filter((x) => /\/templates\/move-test(?:\/checked)?$/.test(x)))).toEqual(["PUT /templates/move-test/checked", "DELETE /templates/move-test/checked"]);
     await expect.poll(() => srvTemplates(page)).toEqual([]);
     await reload(page);
     expect(await localMoves(page)).toEqual(action === "edit" ? [{ ...moveFixture, description: "Newer local edit", updatedAt: expect.any(Number) }] : []);
@@ -305,4 +305,112 @@ test("a delayed first upload cannot overwrite a newer server move", async ({ pag
   await expect(page.locator("#viewLive")).toBeVisible();
   expect(await localMoves(page)).toEqual([]);
   expect(await srvTemplates(page)).toEqual([{ ...moveFixture, description: "Newer server edit", scope: "server", updatedAt: expect.any(Number) }]);
+});
+
+test("an old account's delayed save does not invalidate the new account template list", async ({ page }) => {
+  await useConfig(page, { password: "pw" });
+  await page.addInitScript((tp) => {
+    sessionStorage.setItem("srv.user", "alice");
+    sessionStorage.setItem("srv.templates", JSON.stringify({
+      [tp.id]: { ...tp, scope: "server" }, other: { ...tp, id: "other", name: "Other fixture", scope: "server" },
+    }));
+  }, moveFixture);
+  await openApp(page);
+  await page.click("#toTpl");
+  await expect(page.locator(".card", { hasText: moveFixture.name })).toHaveCount(1);
+  await page.evaluate((tp) => {
+    const real = window.fetch;
+    window.fetch = async (url, opt) => {
+      const path = String(url), method = opt?.method || "GET";
+      if (/\/templates\/move-test(?:\/checked)?$/.test(path) && method === "PUT") {
+        const res = await real(url, opt); // 旧账户的写入已完成，只延迟应答
+        await new Promise<void>((resolve) => { (window as any).__finishOld = resolve; });
+        return res;
+      }
+      if (/\/templates\/other(?:\/checked)?$/.test(path) && method === "PUT") {
+        return new Response(JSON.stringify({ error: "login required", login: true }), { status: 401 });
+      }
+      if (path.endsWith("/templates") && method === "GET" && sessionStorage.getItem("srv.user") === "bob") {
+        await new Promise<void>((resolve) => { (window as any).__finishList = resolve; });
+        return new Response(JSON.stringify({ templates: [{ ...tp, id: "new-account", name: "New account template", scope: "server" }] }), { status: 200 });
+      }
+      return real(url, opt);
+    };
+  }, moveFixture);
+  await editMove(page);
+  await page.click("#dSave");
+  await page.waitForFunction(() => typeof (window as any).__finishOld === "function");
+  await expect(page.locator("#viewTpl")).toBeVisible();
+  await page.locator(".card", { hasText: "Other fixture" }).locator("button.i-edit").click();
+  await page.click("#tabDraft");
+  await page.click("#dSave");
+  await expect(page.locator("#login")).toBeVisible();
+  await page.fill("#loginName", "bob");
+  await page.fill("#loginPw", "pw");
+  await page.click("#loginGo");
+  await page.waitForFunction(() => typeof (window as any).__finishList === "function");
+  await page.evaluate(async () => {
+    (window as any).__finishOld();
+    await new Promise((r) => setTimeout(r, 0));
+    (window as any).__finishList();
+  });
+  await expect(page.locator(".card", { hasText: "New account template" })).toHaveCount(1);
+  await expect(page.locator(".card", { hasText: moveFixture.name })).toHaveCount(0);
+});
+
+test("a queued template deletion cannot target a different account after a cookie change", async ({ page }) => {
+  await openMove(page, false);
+  await page.evaluate(() => {
+    const real = window.fetch;
+    window.fetch = async (url, opt) => {
+      if (/\/templates\/move-test(?:\/checked)?$/.test(String(url)) && opt?.method === "PUT") {
+        const res = await real(url, opt); // Alice (“test”) 已写入，响应延迟
+        await new Promise<void>((resolve) => { (window as any).__finishMove = resolve; });
+        return res;
+      }
+      return real(url, opt);
+    };
+  });
+  await editMove(page);
+  await page.check("#dServer");
+  await page.click("#dSave");
+  await waitMove(page);
+  await page.click("#toTpl");
+  const card = page.locator(".card", { hasText: moveFixture.name });
+  await card.locator("button.i-trash").click();
+  await card.locator("button.i-trash").click();
+  await expect(card).toHaveCount(0);
+  // 模拟其他标签页切换共享登录 cookie：当前页面还认为是 test，服务器实际看到 bob。
+  const bob = { ...moveFixture, name: "Bob fixture", scope: "server" };
+  await page.evaluate((bob) => {
+    sessionStorage.setItem("srv.user", "bob");
+    sessionStorage.setItem("srv.templates", JSON.stringify({ [bob.id]: bob }));
+  }, bob);
+  await finishMove(page);
+  await expect(page.locator("#partial")).toContainText("Could not delete the template on the server");
+  expect(await srvTemplates(page)).toEqual([bob]);
+});
+
+test("an old server cannot queue an overlapping template mutation", async ({ page }) => {
+  await useConfig(page, { templateUserGuard: false });
+  await openMove(page, false);
+  await delayMove(page);
+  await editMove(page);
+  await page.check("#dServer");
+  await page.click("#dSave");
+  await waitMove(page);
+  await page.click("#toTpl");
+  await editMove(page);
+  await page.fill("#dDesc", "Newer local edit");
+  await page.click("#dSave");
+  await expect(page.locator("#partial")).toContainText("Wait for the current template request");
+  await expect(page.locator("#viewCreate")).toBeVisible();
+  expect(await localMoves(page)).toEqual([moveFixture]);
+  await finishMove(page);
+  await expect.poll(() => srvTemplates(page)).toHaveLength(1);
+  // 旧请求已完成后可以重新提交这次草稿，安全搬回本机。
+  await page.click("#dSave");
+  await expect(page.locator("#viewTpl")).toBeVisible();
+  await expect.poll(() => srvTemplates(page)).toEqual([]);
+  expect(await localMoves(page)).toEqual([{ ...moveFixture, description: "Newer local edit", updatedAt: expect.any(Number) }]);
 });

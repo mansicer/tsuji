@@ -178,7 +178,7 @@ function core(o: ServerOpts) {
 
     if (p === "/config" && m === "GET") {
       const c = await models();
-      return send(res, 200, { user, models: c.models, defaults: c.defaults, asrMode, serverTemplates: !!store, login: !!o.accessPassword, creatorResume: !!o.creatorResume, asrBinary: true, tplHash: true });
+      return send(res, 200, { user, models: c.models, defaults: c.defaults, asrMode, serverTemplates: !!store, login: !!o.accessPassword, creatorResume: !!o.creatorResume, asrBinary: true, tplHash: true, templateUserGuard: true });
     }
 
     if (p === "/templates" && m === "GET") {
@@ -192,9 +192,12 @@ function core(o: ServerOpts) {
       await addExamples(store, user); await store.markSeeded(user);
       return send(res, 200, { templates: await store.list(user) });
     }
-    const tm = p.match(/^\/templates\/([^/]+)$/);
+    const tm = p.match(/^\/templates\/([^/]+)(\/checked)?$/);
     if (tm && (m === "PUT" || m === "DELETE")) {
       if (!store) throw noStore(409);
+      // 延迟的模板请求必须仍属于提交时的账户；比对已认证身份，而不是用请求头选择账户。
+      const expected = req.headers["x-tsuji-expected-user"];
+      if (tm[2] && expected !== encodeURIComponent(JSON.stringify(user))) throw new HttpError(409, "template account changed");
       const id = decodeURIComponent(tm[1]);
       if (!id || id.length > 200) throw new HttpError(400, "bad id");
       if (m === "PUT") {

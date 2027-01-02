@@ -152,16 +152,20 @@ function getTemplate(id: string): Template | undefined { return allTemplates().f
 // 同一模板的服务器写入/删除按用户操作顺序执行，避免搬迁中的慢 PUT 覆盖后来的删除。
 const srvWrites = new Map<string, Promise<unknown>>();
 let srvAccountGen = 0;
-function invalidateServerWrites(): void { srvAccountGen++; srvGen++; srvWrites.clear(); }
-function queueServer<T>(id: string, run: (current: () => boolean) => Promise<T>): Promise<T> {
+function invalidateServerWrites(): void { srvAccountGen++; srvGen++; srvUser = ""; srvWrites.clear(); }
+/** 旧服务器没有按账户防止迟到请求的能力，不能排队发送。 */
+function canMutateServer(id: string): boolean {
+  if (srvUser && (!srvWrites.has(id) || api.caps.templateUserGuard)) return true;
+  flash(t("flash.tplWait")); return false;
+}
+function queueServer<T>(id: string, run: (current: () => boolean, expectedUser?: string) => Promise<T>): Promise<T> {
   const tail = srvWrites.get(id);
-  const user = srvUser, accountGen = srvAccountGen;
+  const user = srvUser, accountGen = srvAccountGen, expectedUser = api.caps.templateUserGuard ? user : undefined;
   const sameAccount = () => srvUser === user && srvAccountGen === accountGen;
   const current = () => sameAccount() && api.caps.serverTemplates && srvWrites.get(id) === next;
-  const next = (tail || Promise.resolve()).catch(() => {}).then(() => {
-    if (!sameAccount()) throw new Error("account changed");
-    return run(current);
-  }).finally(() => { if (srvWrites.get(id) === next) srvWrites.delete(id); });
+  const start = () => sameAccount() ? run(current, expectedUser) : Promise.reject(new Error("account changed"));
+  // 没有前序请求时同步发出，兼容未支持账户核对的旧服务器；否则由服务器校验账户后才写入。
+  const next = (tail ? tail.catch(() => {}).then(start) : start()).finally(() => { if (srvWrites.get(id) === next) srvWrites.delete(id); });
   srvWrites.set(id, next);
   return next;
 }
@@ -171,14 +175,15 @@ function putTemplate(tp: Template): boolean | Promise<boolean> {
   const scope = !api.caps.serverTemplates ? "local" : tp.scope || (prev && prev.scope) || "local";
   const clean: Template = { ...(voices && Object.keys(voices).length ? { voices } : {}), id: tp.id, name: tp.name, source: tp.source, target: tp.target, description: tp.description || "", style: tp.style || "", asrPrompt: tp.asrPrompt || "", spkNotes: tp.spkNotes || "", glossary: tp.glossary || "", updatedAt: Date.now() };
   if (scope === "server") {
+    if (!canMutateServer(tp.id)) return false;
     const remote: Template = { ...clean, scope: "server" };
     const local = userTemplates().find((x) => x.id === tp.id);
     srvGen++;
     if (local) {
       // 搬到服务器：PUT 成功之前保留完整的本机原件（包括草稿里没有的声纹）。
       const original = JSON.stringify(local);
-      return queueServer(tp.id, async (current) => {
-        const saved = await api.putTemplate(remote);
+      return queueServer(tp.id, async (current, expectedUser) => {
+        const saved = await api.putTemplate(remote, expectedUser);
         if (!saved || saved.id !== tp.id || saved.scope !== "server") throw new Error("invalid template response");
         // 较新的操作（或另一个标签页改过本机副本）不能被迟到的回执删除。
         if (!current() || JSON.stringify(userTemplates().find((x) => x.id === tp.id)) !== original) return false;
@@ -192,23 +197,27 @@ function putTemplate(tp: Template): boolean | Promise<boolean> {
       }).catch((e) => { console.error(e); flash(t("flash.tplSave") + errText(e)); return false; });
     }
     setSrvTemplates(srvTemplates().filter((x) => x.id !== tp.id).concat(remote));
-    void queueServer(tp.id, async () => { await api.putTemplate(remote); srvGen++; })
+    void queueServer(tp.id, async (current, expectedUser) => { await api.putTemplate(remote, expectedUser); if (current()) srvGen++; })
       .catch((e) => { console.error(e); flash(t("flash.tplSave") + errText(e)); });
   } else {
+    const remote = api.caps.serverTemplates && (srvTemplates().some((x) => x.id === tp.id) || srvWrites.has(tp.id));
+    if (remote && !canMutateServer(tp.id)) return false;
     if (!store.set("templates", JSON.stringify(userTemplates().filter((x) => x.id !== tp.id).concat(clean)))) return false;
-    if (srvTemplates().some((x) => x.id === tp.id) || srvWrites.has(tp.id)) dropServer(tp.id);
+    if (remote) dropServer(tp.id);
   }
   if (cfg.tpl && cfg.tpl.id === tp.id) refreshTemplate();
   return true;
 }
 function dropServer(id: string): void {
   srvGen++; setSrvTemplates(srvTemplates().filter((x) => x.id !== id));
-  void queueServer(id, async () => { await api.deleteTemplate(id); srvGen++; })
+  void queueServer(id, async (current, expectedUser) => { await api.deleteTemplate(id, expectedUser); if (current()) srvGen++; })
     .catch((e) => { console.error(e); flash(t("flash.tplDel") + errText(e)); });
 }
 function removeTemplate(id: string): void {
+  const remote = api.caps.serverTemplates && (srvTemplates().some((x) => x.id === id) || srvWrites.has(id));
+  if (remote && !canMutateServer(id)) return;
   if (userTemplates().some((x) => x.id === id) && !store.set("templates", JSON.stringify(userTemplates().filter((x) => x.id !== id)))) return;
-  if (srvTemplates().some((x) => x.id === id) || srvWrites.has(id)) dropServer(id);
+  if (remote) dropServer(id);
   if (cfg.tpl && cfg.tpl.id === id) refreshTemplate();
 }
 /** 启动时从服务器取模板列表;失败就继续用缓存 */
