@@ -73,13 +73,13 @@ describe("store", () => {
   it("reads, writes and removes prefixed keys", async () => {
     const ls = memLS(); vi.stubGlobal("localStorage", ls);
     const { store } = await fresh();
-    store.set("a", "1"); store.set("o", JSON.stringify({ x: 1 }));
+    expect(store.set("a", "1")).toBe(true); expect(store.set("o", JSON.stringify({ x: 1 }))).toBe(true);
     expect(ls.data.get("jls.a")).toBe("1");
     expect(store.get("a", "d")).toBe("1");
     expect(store.get("missing", "d")).toBe("d");
     expect(store.json("o", null)).toEqual({ x: 1 });
     expect(store.json("missing", [])).toEqual([]);
-    store.set("a", null);
+    expect(store.set("a", null)).toBe(true);
     expect(ls.data.has("jls.a")).toBe(false);
   });
   it("falls back to defaults and reports failed writes when localStorage throws", async () => {
@@ -88,10 +88,10 @@ describe("store", () => {
     const warn = vi.fn(); setStorageWarn(warn);
     expect(store.get("a", "d")).toBe("d");
     expect(store.json("a", [1])).toEqual([1]);
-    store.set("a", null);
+    expect(store.set("a", null)).toBe(false);
     expect(warn).not.toHaveBeenCalled();
     expect(console.error).not.toHaveBeenCalled();
-    store.set("a", "1");
+    expect(store.set("a", "1")).toBe(false);
     expect(warn.mock.calls).toEqual([["full"]]);
   });
 });

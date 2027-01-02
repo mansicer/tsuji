@@ -9,7 +9,7 @@ export function setStorageWarn(fn: (kind: StorageWarnKind) => void): void { warn
 
 export const store = {
   get<T>(k: string, d: T): string | T { try { const v = localStorage.getItem("jls." + k); return v === null ? d : v; } catch { return d; } },
-  set(k: string, v: string | null): void { try { v === null ? localStorage.removeItem("jls." + k) : localStorage.setItem("jls." + k, v); } catch (e) { if (v !== null) storageFailed(e); } },
+  set(k: string, v: string | null): boolean { try { v === null ? localStorage.removeItem("jls." + k) : localStorage.setItem("jls." + k, v); return true; } catch (e) { if (v !== null) storageFailed(e); return false; } },
   json(k: string, d: any): any { try { return JSON.parse(this.get(k, "null")) ?? d; } catch { return d; } },
 };
 // 存储写满时提示(一分钟最多一次;字幕还在页面上,删掉旧会话腾出空间后会继续保存);

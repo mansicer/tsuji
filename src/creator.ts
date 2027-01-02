@@ -20,7 +20,7 @@ export interface Creator { editId: string | null; draft: Draft | null; msgs: Cre
 export interface CreatorDeps {
   show: (v: View) => void;
   newSession: (tplId: string) => void;
-  putTemplate: (tp: Template) => void;
+  putTemplate: (tp: Template) => boolean | Promise<boolean>;
   newId: () => string;
   applySettings: () => void;
   addMtCost: (model: string, u: Usage | undefined, extra?: number) => void;
@@ -31,6 +31,7 @@ let deps: CreatorDeps;
 const CREATOR_TURNS = 10;
 export let creator: Creator = store.json("creator", null) || { editId: null, draft: null, msgs: [] };
 let creatorBusy = false, glossTextMode = false;
+const savingCreators = new WeakSet<Creator>();
 let activeTurn: AbortController | null = null;
 function cancelTurn() { activeTurn?.abort(); activeTurn = null; }
 function saveCreator() { store.set("creator", JSON.stringify(creator)); }
@@ -70,6 +71,7 @@ function renderChat() {
 }
 function renderDraft() {
   const d = creator.draft!;
+  $("#dSave").disabled = $("#dSaveStart").disabled = savingCreators.has(creator);
   $("#dName").value = d.name; $("#dSource").value = d.source; $("#dTarget").value = d.target;
   $("#dServer").checked = creatorScope() === "server"; $("#dServerBox").hidden = !api.caps.serverTemplates; // 部署没有服务器模板时全存本机
   $("#dDesc").value = d.description; $("#dStyle").value = d.style; $("#dAsr").value = d.asrPrompt; $("#dSpkNotes").value = d.spkNotes || ""; $("#dGlossText").value = d.glossary;
@@ -247,13 +249,22 @@ async function creatorSend() {
   };
   await runTurn({ body, model, jobId: newJobId(), files, startedAt: Date.now(), startedOnServer: false });
 }
-function saveDraft() {
-  const d = creator.draft!;
+async function saveDraft() {
+  const own = creator, d = own.draft!;
   if (!d.name.trim()) { setTab("draft"); $("#dName").focus(); flashBtn($("#dSave"), t("draft.needName")); return null; }
-  const id = creator.editId || deps.newId();
-  deps.putTemplate({ ...d, name: d.name.trim(), id, scope: creatorScope() });
-  creator.editId = id; saveCreator();
-  return id;
+  if (savingCreators.has(own)) return null;
+  const id = own.editId || deps.newId(), scope = creatorScope(), snapshot = JSON.stringify(d);
+  savingCreators.add(own); $("#dSave").disabled = $("#dSaveStart").disabled = true;
+  try {
+    if (!(await deps.putTemplate({ ...d, name: d.name.trim(), id, scope }))) return null;
+    // 搬迁等待网络时可能已经离开编辑页或开始另一个草稿，不能替用户跳回旧操作。
+    if (creator !== own || state.view !== "create" || creatorScope() !== scope || JSON.stringify(own.draft) !== snapshot) return null;
+    own.editId = id; saveCreator();
+    return id;
+  } finally {
+    savingCreators.delete(own);
+    if (creator === own) $("#dSave").disabled = $("#dSaveStart").disabled = false;
+  }
 }
 /** main.ts 启动时调用一次(在原来这段代码的位置):注入依赖、绑定创建页的按钮和输入框 */
 export function initCreator(d: CreatorDeps): void {
@@ -271,8 +282,8 @@ export function initCreator(d: CreatorDeps): void {
   $("#attachFile").onchange = async (e: Event) => { const inp = e.target as HTMLInputElement; await addAttachments([...inp.files!]); inp.value = ""; };
   $("#chatSend").onclick = creatorSend;
   $("#chatInput").addEventListener("keydown", (e: KeyboardEvent) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) creatorSend(); });
-  $("#dSave").onclick = () => { if (saveDraft()) deps.show("tpl"); };
-  $("#dSaveStart").onclick = () => { const id = saveDraft(); if (id) { deps.newSession(id); deps.show("live"); } };
+  $("#dSave").onclick = async () => { if (await saveDraft()) deps.show("tpl"); };
+  $("#dSaveStart").onclick = async () => { const id = await saveDraft(); if (id) { deps.newSession(id); deps.show("live"); } };
   $("#dDiscard").onclick = (e: Event) => {
     const b = e.target as HTMLElement;
     if (!b.dataset.armed) { b.dataset.armed = "1"; flashBtn(b, t("confirm.again")); setTimeout(() => delete b.dataset.armed, 2000); return; }

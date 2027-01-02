@@ -31,7 +31,7 @@ export interface SpeakerDeps {
   seekTo(ms: number): void;
   saveLines(): void;
   getTemplate(id: string): Template | undefined;
-  putTemplate(tp: Template): void;
+  putTemplate(tp: Template): boolean | Promise<boolean>;
   applySettings(): void;
   addMtCost(model: string, usage: unknown): void;
   openSettings(): void;
@@ -192,9 +192,9 @@ function spkVote() {
 }
 // 模板声纹库:{ 名字: { v: base64(192 维 float32), d: 累计秒数, alts? } }。确认过组名后存进模板,之后同一模板的文件自动对照
 function spkGroupVecs() { return state.spk!.groups!.map((_, k) => state.spk!.cents!.subarray(k * SPK_DIM, (k + 1) * SPK_DIM)); } // 各组质心
-function spkSaveVoices() {
-  const tp = D.getTemplate(cfg.tpl.id); if (!tp || !state.spk) return;
-  const groups = state.spk.groups!;
+async function spkSaveVoices() {
+  const tp = D.getTemplate(cfg.tpl.id), own = state.spk; if (!tp || !own) return;
+  const groups = own.groups!;
   const lib: Record<string, Voice> = { ...(tp.voices || {}) }, acc: Record<string, { v: Float32Array; d: number }> = {}, G = spkGroupVecs();
   for (let k = 0; k < groups.length; k++) {
     const nm = spkName(k); if (nm === t("spk.n", { n: k + 1 })) continue; // 没认出名字的组不存
@@ -206,7 +206,9 @@ function spkSaveVoices() {
     if (old) { const ov = b64f32(old.v); for (let i = 0; i < SPK_DIM; i++) a.v[i] += ov[i] * old.d; a.d += old.d; }
     lib[nm] = { ...old, v: f32b64(spkNorm(a.v)), d: Math.round(a.d) }; // 文件会话只更新 v,现场收音存的 alts 保留
   }
-  D.putTemplate({ ...tp, voices: lib }); renderSpk(); spkMsg(t("spk.saved", { names: Object.keys(acc).join("、") || "—" }));
+  const saved = await D.putTemplate({ ...tp, voices: lib });
+  if (state.spk !== own) return;
+  renderSpk(); if (saved) spkMsg(t("spk.saved", { names: Object.keys(acc).join("、") || "—" }));
 }
 // 对照规则见 spk/engine.ts 的 match(余弦 ≥ 0.88、比第二像的高 0.05 以上、互为最像;v 和 alts 取最像的);
 // 同一声优的「本人声线」和「角色声线」可能互相匹配,所以只作为提示交给 GPT,由它按本集是角色回还是本人回定名字
@@ -318,11 +320,11 @@ export function initSpeaker(deps: SpeakerDeps): void {
     spkAuto(); renderSpk();
   };
   $("#spkSaveVoices").onclick = spkSaveVoices;
-  $("#spkClearVoices").onclick = () => {
+  $("#spkClearVoices").onclick = async () => {
     const b = $("#spkClearVoices");
     if (!b.dataset.armed) { b.dataset.armed = "1"; b.textContent = t("confirm.again"); setTimeout(() => { delete b.dataset.armed; b.textContent = t("spk.clearVoices"); }, 3000); return; }
     delete b.dataset.armed; b.textContent = t("spk.clearVoices");
-    const tp = D.getTemplate(cfg.tpl.id); if (tp) { D.putTemplate({ ...tp, voices: {} }); renderSpk(); }
+    const tp = D.getTemplate(cfg.tpl.id), own = state.spk; if (tp && await D.putTemplate({ ...tp, voices: {} }) && state.spk === own) renderSpk();
   };
   $("#spkSettings").onclick = () => { D.openSettings(); $("#secSpk").scrollIntoView({ block: "start" }); };
   $("#spkConfirmOk").onclick = () => { store.set("spkConsent", "1"); $("#spkConfirm").hidden = true; spkSetOn(true); };

@@ -35,7 +35,7 @@ export interface LiveSpkApi {
 export interface LiveSpkDeps {
   saveLines(): void;
   getTemplate(id: string): Template | undefined;
-  putTemplate(tp: Template): void;
+  putTemplate(tp: Template): boolean | Promise<boolean>;
   isFileSess(): boolean;
   /** 性能数字变了(信息栏刷新) */
   onStats?(): void;
@@ -289,17 +289,22 @@ function openSave() {
   const box = $("#lspkSaveBox"), named = core.visible().filter((g) => g.name);
   if (!box.hidden || !named.length) { box.hidden = true; return; }
   const checks = named.map((g) => el("input", { type: "checkbox", checked: g.src === "manual" || g.src === "gpt-evidence" || g.src === "library", value: String(g.id) }));
+  const save = el("button", { className: "btn primary i-download", id: "lspkSaveDo", textContent: t("lspk.saveDo"), onclick: async () => {
+    save.disabled = true;
+    try { if (await saveVoices(checks.filter((c) => c.checked).map((c) => Number(c.value))) && box.contains(save)) box.hidden = true; }
+    finally { save.disabled = false; }
+  } });
   box.replaceChildren(
     el("div", { className: "hint", textContent: t("lspk.saveHint") }),
     ...named.map((g, i) => el("label", { className: "check" }, checks[i], " ", el("i", { className: "dot", style: "--c:" + color(g.id) }), `${g.name} · ${letterOf(g.id)} · ${fmtClock(g.dur * 1000)} · ${t("lspk.src." + g.src)}`)),
     el("div", { className: "btns" },
-      el("button", { className: "btn primary i-download", id: "lspkSaveDo", textContent: t("lspk.saveDo"), onclick: () => { saveVoices(checks.filter((c) => c.checked).map((c) => Number(c.value))); box.hidden = true; } }),
+      save,
       el("button", { className: "btn", textContent: t("lspk.cancel"), onclick: () => { box.hidden = true; } })));
   box.hidden = false;
 }
 /** 选中的组存进模板声纹库:按名字合并,作为 src: "live" 的 alt(和已有的 live alt 按时长加权合并);库里没这个人时 v 只占位(d = 0) */
-function saveVoices(ids: number[]) {
-  const tp = D.getTemplate(cfg.tpl.id); if (!tp) return;
+async function saveVoices(ids: number[]): Promise<boolean> {
+  const tp = D.getTemplate(cfg.tpl.id), own = core; if (!tp) return false;
   const voices = { ...(tp.voices || {}) }, acc: Record<string, { v: Float32Array; d: number }> = {};
   for (const id of ids) {
     const g = core.group(id); if (!g || !g.name) continue;
@@ -314,9 +319,12 @@ function saveVoices(ids: number[]) {
     if (k >= 0) alts[k] = alt; else alts.push(alt);
     voices[nm] = old ? { ...old, alts } : { v: alt.v, d: 0, alts };
   }
-  if (!Object.keys(acc).length) return;
-  D.putTemplate({ ...tp, voices });
-  savedMsg = t("lspk.saved", { names: Object.keys(acc).join(getSep()) }); ui();
+  if (!Object.keys(acc).length) return false;
+  savedMsg = "";
+  const saved = await D.putTemplate({ ...tp, voices });
+  if (core !== own) return false;
+  if (saved) savedMsg = t("lspk.saved", { names: Object.keys(acc).join(getSep()) });
+  ui(); return saved;
 }
 
 // ---------- 界面:给组起名 ----------
